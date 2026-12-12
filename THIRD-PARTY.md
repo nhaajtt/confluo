@@ -18,5 +18,6 @@ versions are pinned in `Cargo.lock` and `app/pnpm-lock.yaml`.
 | Tauri and its plugins | MIT / Apache-2.0 |
 | SolidJS | MIT |
 | Geist and Geist Mono typefaces | SIL Open Font License 1.1 |
+| Archivo typeface (website) | SIL Open Font License 1.1 |
 
 Run `cargo tree --workspace --edges normal` for the complete list.
