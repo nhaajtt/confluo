@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "confluo-bridge",
  "confluo-engine",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "confluo-engine",
  "confluo-net",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "socket2",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "confluo-testsrv"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "http-body-util",

@@ -1,6 +1,6 @@
 [package]
 name = "confluo-engine"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 
 [dependencies]
@@ -22,7 +22,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 tracing = "0.1.44"
 url = "2.5.8"
 webpki-roots = "1.0.12"
-confluo-net = { version = "0.2.0", path = "../confluo-net" }
+confluo-net = { version = "0.2.1", path = "../confluo-net" }
 
 [dev-dependencies]
 proptest = "1.12.0"

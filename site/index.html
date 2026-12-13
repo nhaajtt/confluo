@@ -37,8 +37,8 @@
     <div class="pitch">
       <h1><span lang="en">All your networks,<br>in one download</span><span lang="vi">Mọi mạng bạn có,<br>trong một lần tải</span></h1>
       <p class="lede"><span lang="en">Confluo is a download manager for Windows. It pulls one file through Ethernet, Wi-Fi and your phone at the same time.</span><span lang="vi">Confluo là trình tải file cho Windows. Nó kéo một file qua dây LAN, Wi-Fi và điện thoại cùng lúc.</span></p>
-      <p class="go"><a class="button" href="download/Confluo-setup.exe"><span lang="en">Download for Windows</span><span lang="vi">Tải cho Windows</span></a><a class="button quiet" href="https://github.com/nhaajtt/confluo"><span lang="en">Source on GitHub</span><span lang="vi">Mã nguồn trên GitHub</span></a> <span class="note"><span lang="en">2.6 MB, free, open source</span><span lang="vi">2,6 MB, miễn phí, mã nguồn mở</span></span></p>
-      <p class="later"><button id="share" type="button"><span lang="en">Send the link to my PC</span><span lang="vi">Gửi link sang máy tính</span></button> <span id="shared" role="status"></span></p>
+      <div class="go"><div class="command" data-ui><code>irm https://confluo.nhaajt.com/install.ps1 | iex</code><button type="button" class="copy">Copy</button></div><button id="share" type="button" class="button"><span lang="en">Send the link to my computer</span><span lang="vi">Gửi link sang máy tính</span></button><a class="button quiet" href="https://github.com/nhaajtt/confluo"><span lang="en">Source on GitHub</span><span lang="vi">Mã nguồn trên GitHub</span></a></div>
+      <p class="note"><span id="how"><span lang="en">Paste the line into PowerShell. 2.6 MB, free, open source.</span><span lang="vi">Dán dòng lệnh vào PowerShell. 2,6 MB, miễn phí, mã nguồn mở.</span></span> <span id="shared" role="status"></span></p>
     </div>
     <button type="button" class="source ethernet" data-net="0" aria-pressed="false"><b><span lang="en">Ethernet</span><span lang="vi">Dây LAN</span></b> <span class="speed">400 Mb/s</span></button>
     <button type="button" class="source wifi" data-net="1" aria-pressed="false"><b><span lang="en">Wi-Fi</span><span lang="vi">Wi-Fi</span></b> <span class="speed">180 Mb/s</span></button>
@@ -180,12 +180,11 @@
   <div class="text">
     <h2><span lang="en">Install Confluo</span><span lang="vi">Cài Confluo</span></h2>
     <p class="large"><span lang="en">One line in PowerShell, on Windows 10 or 11. Run the line again whenever you want to update.</span><span lang="vi">Một dòng trong PowerShell, trên Windows 10 hoặc 11. Muốn cập nhật thì chạy lại đúng dòng đó.</span></p>
-    <div class="command" data-ui><code id="line">irm https://confluo.nhaajt.com/install.ps1 | iex</code><button id="copy" type="button">Copy</button></div>
+    <div class="command" data-ui><code>irm https://confluo.nhaajt.com/install.ps1 | iex</code><button type="button" class="copy">Copy</button></div>
     <p><span lang="en">It brings everything: the app, a desktop icon and the confluo command for terminals. The download is checked by SHA-256 and installed for your user only.</span><span lang="vi">Nó cài trọn bộ: app, icon ngoài desktop và lệnh confluo cho Terminal. File tải về được kiểm SHA-256 và chỉ cài cho tài khoản của bạn.</span> <a href="install.ps1"><span lang="en">Read the script first</span><span lang="vi">Đọc script trước</span></a></p>
   </div>
   <div class="aside">
-    <p><a class="button" href="download/Confluo-setup.exe">Confluo-setup.exe</a></p>
-    <p><span lang="en">Or take the installer and run it yourself. If you want to check it first, its SHA-256 is</span><span lang="vi">Hoặc tải bộ cài về và tự chạy. Muốn kiểm tra trước thì SHA-256 của nó là</span> <code id="sha">__SHA256__</code></p>
+    <p><span lang="en">Confluo has no paid signing certificate, so the script does the checking: it installs nothing unless the file it fetched has this SHA-256,</span><span lang="vi">Confluo chưa có chứng chỉ ký số trả phí, nên script tự kiểm tra: nó chỉ cài khi file tải về có đúng mã SHA-256 này,</span> <code id="sha">__SHA256__</code></p>
     <p><span lang="en">No account, no ads, no telemetry, and no server in the middle.</span><span lang="vi">Không tài khoản, không quảng cáo, không thu thập dữ liệu, không máy chủ trung gian.</span></p>
   </div>
   <p class="giant field" aria-hidden="true">Confluo</p>

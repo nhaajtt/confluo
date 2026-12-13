@@ -71,9 +71,9 @@ irm https://confluo.nhaajt.com/install.ps1 | iex
 
 It downloads the installer, checks its SHA-256 and installs for your user only: the app with
 everything it uses, an icon on the desktop, and the command `confluo` in new terminals. Run it again
-to update. Or download `Confluo_0.2.0_x64-setup.exe` from the
-[latest release](https://github.com/nhaajtt/confluo/releases/latest); it is not code-signed yet,
-so Windows SmartScreen asks before running it (More info, then Run anyway).
+to update. The same installer is in the [latest release](https://github.com/nhaajtt/confluo/releases/latest)
+for machines that can't run the command; opened from a browser, Windows asks about it first, because it
+has no paid signing certificate.
 
 Confluo is written in Rust with a Tauri shell. Windows is the tested platform; the engine also
 builds and passes its tests on Linux and macOS.

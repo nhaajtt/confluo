@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Downloads over HTTPS agree on their keys in a way that also resists a future quantum computer, with every
+  server that offers it.
+- Every library is up to date; this closes three reports against serde_json and one against cookie.
+
 ## 0.2.0
 
 One command installs everything
