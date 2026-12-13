@@ -5,7 +5,6 @@ edition.workspace = true
 
 [dependencies]
 socket2 = { version = "0.6.5", features = ["all"] }
-thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "rt", "time", "macros", "sync"] }
 tracing = "0.1.44"
 
