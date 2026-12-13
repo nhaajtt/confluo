@@ -134,7 +134,7 @@ film.addEventListener("click", () => { if (film.paused) film.play().catch(() => 
 const agent = navigator.userAgent, phone = /Android|iPhone|iPad/.test(agent) || (/Mac/.test(agent) && navigator.maxTouchPoints > 1);
 const other = phone ? "" : /Mac/.test(agent) ? "Mac" : /Win/.test(agent) ? "" : /Linux|X11/.test(agent) ? "Linux" : "";
 onLang(() => {
-  if (phone) $("how").textContent = say("One command installs it on your Windows PC. 2.6 MB, free, open source.", "Một dòng lệnh là cài xong trên máy Windows. 2,6 MB, miễn phí, mã nguồn mở.");
+  if (phone) $("how").textContent = say("One command installs it on your Windows PC. 3 MB, free, open source.", "Một dòng lệnh là cài xong trên máy Windows. 3 MB, miễn phí, mã nguồn mở.");
   else if (other) $("how").textContent = say(`You're on ${other === "Mac" ? "a Mac" : "Linux"}. Confluo runs on Windows 10 and 11: install it there.`, `Bạn đang dùng ${other}. Confluo chạy trên Windows 10 và 11, hãy cài nó ở đó.`);
 });
 

@@ -1,3 +1,4 @@
+import { version } from "../package.json";
 import mark from "./mark.png";
 import { For, Show } from "solid-js";
 import { CommandBar, setupOpen, setSetupOpen } from "./command";
@@ -52,7 +53,7 @@ export default function App() {
         <span>
           browser <i class="tag" classList={{ on: !!bridge()?.port }}>{bridge()?.port ? `[:${bridge()!.port}]` : "[OFF]"}</i>
         </span>
-        <span class="dim">v0.2.0</span>
+        <span class="dim">v{version}</span>
       </footer>
       <Show when={setupOpen() && settings()}>
         <Setup />
