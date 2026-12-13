@@ -6,7 +6,7 @@
 // the pages, download/Confluo-setup.exe, download/SHA256SUMS and install.ps1 with
 // the checksum and the address filled in.
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -14,8 +14,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.dirname(here);
 const base = (process.argv[2] ?? "https://confluo.nhaajt.com").replace(/\/+$/, "");
 const nsis = path.join(root, "target", "release", "bundle", "nsis");
-const setup = readdirSync(nsis).find((f) => /^Confluo_.*-setup\.exe$/.test(f));
-if (!setup) throw new Error(`no installer in ${nsis}; run "pnpm tauri build" in app/ first`);
+const { version } = JSON.parse(readFileSync(path.join(root, "app", "src-tauri", "tauri.conf.json"), "utf8"));
+const setup = `Confluo_${version}_x64-setup.exe`;
+if (!existsSync(path.join(nsis, setup))) throw new Error(`no ${setup} in ${nsis}; run "pnpm run package" in app/ first`);
 
 const dist = path.join(here, "dist");
 rmSync(dist, { recursive: true, force: true });
