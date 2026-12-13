@@ -2,6 +2,7 @@
 //! takes it away again.
 
 /// `old` with `folder` at the end, or without it; `None` when it already is that way.
+#[cfg(any(windows, test))]
 fn changed(old: &str, folder: &str, wanted: bool) -> Option<String> {
     let plain = |s: &str| s.trim().trim_matches('"').trim_end_matches('\\').to_lowercase();
     let ours = |entry: &&str| plain(entry) == plain(folder);
