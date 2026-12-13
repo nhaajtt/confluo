@@ -1,5 +1,7 @@
 //! `confluo`: the download engine without a window. Used by scripts, tests and benchmarks.
 
+mod path;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,8 +18,10 @@ const USAGE: &str = "\
 confluo - multi-network download engine
 
 USAGE:
+  confluo                 open the app
   confluo get <url> [mirror-url...] [options]
   confluo interfaces
+  confluo path add|remove   put this folder on your PATH, or take it off (the installer does)
 
 OPTIONS (get):
   -o, --dir <path>        folder to save into (default: current folder)
@@ -296,9 +300,39 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("path") => {
+            let done = match argv.next().as_deref() {
+                Some("add") => path::set(true),
+                Some("remove") => path::set(false),
+                _ => Err("say add or remove".into()),
+            };
+            match done {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        None if open_app() => ExitCode::SUCCESS,
+        Some("help" | "-h" | "--help") => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("-V" | "--version") => {
+            println!("confluo {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         _ => {
             print!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Starts the app installed next to this program. `false` when there is none, as in a plain build.
+fn open_app() -> bool {
+    let app = std::env::current_exe()
+        .map(|p| p.with_file_name(format!("confluo-app{}", std::env::consts::EXE_SUFFIX)));
+    app.is_ok_and(|app| app.is_file() && std::process::Command::new(app).spawn().is_ok())
 }

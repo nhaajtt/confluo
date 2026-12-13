@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+One command installs everything
+- The installer carries the command line: `confluo` opens the app from a terminal, `confluo get <link>`
+  downloads without the window. The app's folder goes on your PATH, and off it when you uninstall.
 
 New app icon
 - The app, extension and site icon is now an element tile: "Co", Confluo, number 16, on orange.

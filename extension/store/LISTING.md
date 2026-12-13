@@ -1,8 +1,8 @@
 # Store listing for the Confluo extension
 
 The same package goes to both stores: every file directly inside `extension/`, zipped with
-`manifest.json` at the top level (no `test/` or `store/`). The zip for 0.1.0 is attached to the
-GitHub release as `confluo-extension-0.1.0.zip`.
+`manifest.json` at the top level (no `test/` or `store/`). The zip for 0.2.0 is attached to the
+GitHub release as `confluo-extension-0.2.0.zip`.
 
 ## Common fields
 

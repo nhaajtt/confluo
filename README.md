@@ -69,8 +69,9 @@ One line, pasted into PowerShell (5.1 or 7), no admin rights needed:
 irm https://confluo.nhaajt.com/install.ps1 | iex
 ```
 
-It downloads the installer, checks its SHA-256 and installs for your user only. Run it again to
-update. Or download `Confluo_0.1.0_x64-setup.exe` from the
+It downloads the installer, checks its SHA-256 and installs for your user only: the app with
+everything it uses, an icon on the desktop, and the command `confluo` in new terminals. Run it again
+to update. Or download `Confluo_0.2.0_x64-setup.exe` from the
 [latest release](https://github.com/nhaajtt/confluo/releases/latest); it is not code-signed yet,
 so Windows SmartScreen asks before running it (More info, then Run anyway).
 
@@ -89,7 +90,7 @@ cargo build --release -p confluo-cli      # target/release/confluo(.exe), the en
 cd app
 pnpm install
 pnpm tauri dev                         # run the desktop app
-pnpm tauri build                       # installer in target/release/bundle/nsis/
+pnpm run package                       # installer in target/release/bundle/nsis/
 pnpm typecheck && pnpm lint
 ```
 

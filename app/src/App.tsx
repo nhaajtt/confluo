@@ -52,7 +52,7 @@ export default function App() {
         <span>
           browser <i class="tag" classList={{ on: !!bridge()?.port }}>{bridge()?.port ? `[:${bridge()!.port}]` : "[OFF]"}</i>
         </span>
-        <span class="dim">v0.1.0</span>
+        <span class="dim">v0.2.0</span>
       </footer>
       <Show when={setupOpen() && settings()}>
         <Setup />
