@@ -404,7 +404,9 @@ harmful: Windows' own scanner does that.
 
 How: Google's Magika model (Apache-2.0, 3.16 MB, SHA-256 `fe2d2eb4...`) is part of the program and runs
 on the processor through `tract`. It is loaded the first time a finished file has such a name (about
-7 ms) and costs about 25 ms per file; it adds the model (3.16 MB) and the `tract` code to the program.
+7 ms) and costs about 25 ms per file. It makes the program larger: the release build of the
+command-line program grows from 5,632,000 to 27,355,648 bytes (the model is 3.16 MB, the rest is the
+`tract` runtime, which carries every operation it knows).
 The model's makers publish the answers of their own program for a set of examples; this runtime meets
 them: features 9,261 of 9,261 exactly, 201 of 201 answers for files, 141 of 141 answers for contents
 (labels exactly, scores within 0.001 except one input of 8 bytes, which is within 0.0015); the
