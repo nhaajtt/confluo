@@ -237,7 +237,7 @@ export function Setup() {
               <div class="set">
                 <span>
                   {p.host}
-                  <small>{p.key}</small>
+                  <small class="code">{p.key}</small>
                 </span>
                 <button aria-label={`Forget the key for ${p.host}`} onClick={() => void saveSettings({ minisign_pins: s().minisign_pins.filter((q) => q.host !== p.host) })}>
                   Forget
