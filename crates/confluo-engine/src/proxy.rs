@@ -22,6 +22,8 @@ use crate::error::{Error, Result};
 const MAX_REPLY: usize = 16 * 1024;
 /// How long a system answer (which may have run a PAC script) is reused.
 const CACHE_FOR: Duration = Duration::from_secs(60);
+/// The longest a proxy script (or automatic detection) may take to answer.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A proxy to send a request through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +70,13 @@ fn basic(user: &str, password: &str) -> String {
 #[derive(Debug)]
 enum Kind {
     Direct,
-    Fixed { target: ProxyTarget, bypass: Vec<String> },
+    Fixed {
+        target: ProxyTarget,
+        bypass: Vec<String>,
+    },
     System,
+    /// A proxy was asked for and its address makes no sense: nothing may go out.
+    Unusable,
 }
 
 /// Which proxy, if any, a link goes through.
@@ -80,7 +87,7 @@ pub struct Proxies {
 }
 
 /// Answers per (host, secure), with when they were found.
-type Cache = HashMap<(String, bool), (Instant, Option<ProxyTarget>)>;
+type Cache = HashMap<(String, bool), (Instant, std::result::Result<Option<ProxyTarget>, ()>)>;
 
 impl Proxies {
     fn of(kind: Kind) -> Self {
@@ -103,33 +110,91 @@ impl Proxies {
         Self::of(Kind::Fixed { target, bypass })
     }
 
+    /// A proxy was chosen but cannot be used. Every link fails with that reason, since
+    /// going around the proxy would do what the person wanted to prevent.
+    pub fn unusable() -> Self {
+        Self::of(Kind::Unusable)
+    }
+
     /// The proxy `url` goes through, or `None` for a direct connection.
-    pub async fn for_url(&self, url: &Url) -> Option<ProxyTarget> {
-        if crate::http::is_local(url) {
-            return None;
+    pub async fn for_url(&self, url: &Url) -> crate::Result<Option<ProxyTarget>> {
+        if crate::http::is_this_machine(url) {
+            return Ok(None);
         }
-        let host = url.host_str()?.to_ascii_lowercase();
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return Ok(None) };
         match &self.kind {
-            Kind::Direct => None,
-            Kind::Fixed { target, bypass } => (!bypassed(&host, bypass)).then(|| target.clone()),
+            Kind::Direct => Ok(None),
+            Kind::Unusable => {
+                Err(Error::Proxy("the address in Settings cannot be used; only http:// proxies work".into()))
+            }
+            // Addresses inside the network stay off a proxy that was typed in by hand.
+            Kind::Fixed { target, bypass } => {
+                let inside = host.trim_matches(['[', ']']).parse().is_ok_and(crate::http::is_local_ip);
+                Ok((!inside && !bypassed(&host, bypass)).then(|| target.clone()))
+            }
             Kind::System => {
                 let https = url.scheme() == "https";
                 if let Some((at, found)) = self.cache.lock().unwrap().get(&(host.clone(), https))
                     && at.elapsed() < CACHE_FOR
                 {
-                    return found.clone();
+                    return found.clone().map_err(|()| script_failed());
                 }
-                let asked = url.clone();
-                let found = tokio::task::spawn_blocking(move || system_proxy(&asked)).await.ok().flatten();
+                let asked = origin_only(url);
+                let again = asked.clone();
+                // A script that never answers must not hold a download for ever, and must not
+                // be taken as "no proxy" either: that would send the download around it.
+                let found = match tokio::time::timeout(
+                    SCRIPT_TIMEOUT,
+                    tokio::task::spawn_blocking(move || system_proxy(&asked)),
+                )
+                .await
+                {
+                    Ok(Ok(found)) => Ok(found),
+                    _ => without_script(&again).ok_or(()),
+                };
                 let mut cache = self.cache.lock().unwrap();
                 if cache.len() > 512 {
                     cache.clear();
                 }
                 cache.insert((host, https), (Instant::now(), found.clone()));
-                found
+                found.map_err(|()| script_failed())
             }
         }
     }
+}
+
+/// The link as a proxy script may see it: scheme, host and port. Scripts come from the
+/// network and can send what they see away, so paths, queries and logins stay here
+/// (browsers do the same for HTTPS).
+fn origin_only(url: &Url) -> Url {
+    let mut u = url.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_path("/");
+    u.set_query(None);
+    u.set_fragment(None);
+    u
+}
+
+/// The answer when detection ran out of time and no script was named: detection is on by
+/// default and usually finds nothing, so the rest of the settings decide. `None` when a
+/// script was named.
+#[cfg(windows)]
+fn without_script(url: &Url) -> Option<Option<ProxyTarget>> {
+    let settings = win::Settings::current()?;
+    if settings.script_url.is_some() {
+        return None;
+    }
+    Some(win::resolve(&win::Settings { auto_detect: false, ..settings }, url))
+}
+
+#[cfg(not(windows))]
+fn without_script(_url: &Url) -> Option<Option<ProxyTarget>> {
+    None
+}
+
+fn script_failed() -> crate::Error {
+    crate::Error::Proxy("the proxy script did not answer in time".into())
 }
 
 /// Whether `host` is on a bypass list: `*` for everything, `<local>` for names with no
@@ -241,7 +306,7 @@ pub mod win {
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTO_DETECT_TYPE_DHCP, WINHTTP_AUTO_DETECT_TYPE_DNS_A,
         WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WinHttpCloseHandle,
-        WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl, WinHttpOpen,
+        WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl, WinHttpOpen, WinHttpSetTimeouts,
     };
 
     /// What Internet Options holds.
@@ -322,7 +387,7 @@ pub mod win {
     /// answer is "direct"; `Some(Some(list))`: go through one of these.
     fn script(settings: &Settings, url: &Url) -> Option<Option<String>> {
         let agent = wide("Confluo");
-        let target = wide(url.as_str());
+        let target = wide(super::origin_only(url).as_str());
         let script_url = settings.script_url.as_deref().map(wide);
         // SAFETY: every pointer handed to WinHTTP outlives the calls below; the session
         // is closed on every path; the strings in the answer are taken and freed.
@@ -337,6 +402,8 @@ pub mod win {
             if session.is_null() {
                 return None;
             }
+            // A script server that accepts and never answers must not hold this call for the default 30 s a step.
+            WinHttpSetTimeouts(session, 3000, 3000, 3000, 5000);
             let mut options: WINHTTP_AUTOPROXY_OPTIONS = std::mem::zeroed();
             options.fAutoLogonIfChallenged = TRUE;
             match &script_url {

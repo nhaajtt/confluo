@@ -73,6 +73,14 @@ pub struct Behavior {
     pub content_type: String,
     /// Served at `/proxy.pac` as a proxy auto-configuration script.
     pub pac: Option<String>,
+    /// `/inward` redirects to this address, whatever it is.
+    pub redirect_to: Option<String>,
+    /// The first this many TLS connections are reset in the middle of the handshake
+    /// (a cable pulled, an interface gone).
+    pub handshake_resets: u32,
+    /// After those, this many go silent for good in the handshake (a route that
+    /// swallows packets).
+    pub handshake_silent: u32,
 }
 
 impl Default for Behavior {
@@ -103,6 +111,9 @@ impl Default for Behavior {
             extra_headers: Vec::new(),
             content_type: "application/octet-stream".into(),
             pac: None,
+            redirect_to: None,
+            handshake_resets: 0,
+            handshake_silent: 0,
         }
     }
 }
@@ -232,10 +243,37 @@ impl Server {
                 let acceptor = acceptor.clone();
                 shared.stats.connections.fetch_add(1, Ordering::Relaxed);
                 conns.spawn(async move {
-                    let svc = service_fn(move |req| handle(shared.clone(), peer, req));
+                    let for_svc = shared.clone();
+                    let svc = service_fn(move |req| handle(for_svc.clone(), peer, req));
                     let http = hyper::server::conn::http1::Builder::new();
                     match acceptor {
                         Some(acceptor) => {
+                            let fault = {
+                                let mut b = shared.behavior.lock().unwrap();
+                                if b.handshake_resets > 0 {
+                                    b.handshake_resets -= 1;
+                                    Some(true)
+                                } else if b.handshake_silent > 0 {
+                                    b.handshake_silent -= 1;
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(reset) = fault {
+                                use tokio::io::AsyncReadExt;
+                                let mut stream = stream;
+                                let mut hello = [0u8; 64];
+                                let _ = stream.read(&mut hello).await;
+                                if reset {
+                                    // Closing with no linger sends a reset, not an orderly close.
+                                    #[allow(deprecated)] // a reset is exactly what is wanted
+                                    let _ = stream.set_linger(Some(Duration::ZERO));
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                                return;
+                            }
                             if let Ok(stream) = acceptor.accept(stream).await {
                                 let _ = http.serve_connection(TokioIo::new(stream), svc).await;
                             }
@@ -393,6 +431,12 @@ async fn handle(
     if let Some(rest) = path.strip_prefix("/redirect/") {
         let n: u32 = rest.parse().unwrap_or(0);
         let to = if n <= 1 { "/file".to_string() } else { format!("/redirect/{}", n - 1) };
+        let mut r = empty(StatusCode::FOUND);
+        r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&to).unwrap());
+        return Ok(r);
+    }
+    if path == "/inward" {
+        let to = b.redirect_to.clone().unwrap_or_else(|| "/file".into());
         let mut r = empty(StatusCode::FOUND);
         r.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&to).unwrap());
         return Ok(r);

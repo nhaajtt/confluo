@@ -118,6 +118,45 @@ pub fn is_local(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_local_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => is_local_ip(IpAddr::V6(ip)),
+        Some(url::Host::Domain(d)) => is_local_name(d),
+        None => false,
+    }
+}
+
+/// Names that mean this computer or one nearby: `localhost`, a single label (`nas`,
+/// `router`), and the endings people use at home and at work.
+pub fn is_local_name(name: &str) -> bool {
+    let d = name.trim_end_matches('.').to_ascii_lowercase();
+    !d.contains('.')
+        || [
+            ".localhost",
+            ".local",
+            ".lan",
+            ".home.arpa",
+            ".internal",
+            ".localdomain",
+            ".intranet",
+            ".home",
+            ".corp",
+        ]
+        .iter()
+        .any(|end| d.ends_with(end))
+}
+
+/// This computer itself, or an address that only means something on its own link. No
+/// proxy, whatever the settings say, can be meant for these.
+pub fn is_this_machine(url: &Url) -> bool {
+    let own = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
+                || ip.is_loopback()
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => own(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => own(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
             d == "localhost" || d.ends_with(".localhost")
@@ -189,7 +228,7 @@ impl Conn {
     pub async fn open(bind: Option<&BindSpec>, url: &Url, opts: &RequestOptions) -> Result<Self> {
         let origin = Origin::of(url)?;
         let proxy = match &opts.proxy {
-            Some(p) => p.for_url(url).await,
+            Some(p) => p.for_url(url).await?,
             None => None,
         };
         let (mut tcp, remote) = match &proxy {
@@ -323,6 +362,8 @@ fn build(
             || name == header::RANGE
             || name == header::ACCEPT_ENCODING
             || (secret && !send_secrets)
+            // The proxy's login is ours to give; a header of that name from outside never replaces it.
+            || (plain_via.is_some() && name == header::PROXY_AUTHORIZATION)
         {
             continue;
         }
@@ -419,6 +460,10 @@ pub async fn get(
             && let Some(loc) = response.headers().get(header::LOCATION).map(text_of)
         {
             let next = url.join(&loc).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+            // Judged by the address itself, so it holds through a proxy too, where the
+            // connection shows the proxy and not the server. A public name is not looked
+            // up here: behind a proxy this PC often cannot resolve it, or gets a wrong
+            // answer, and the question alone would tell the local network about it.
             if !started_local && is_local(&next) {
                 return Err(Error::Protocol("refused a redirect to a local address".into()));
             }

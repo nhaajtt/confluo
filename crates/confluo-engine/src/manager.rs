@@ -311,7 +311,7 @@ fn build_proxies(p: &ProxySettings, memory_password: Option<&str>) -> Proxies {
         ProxyMode::System => Proxies::system(),
         ProxyMode::Off => Proxies::direct(),
         ProxyMode::Manual => {
-            let Some(mut target) = ProxyTarget::parse(&p.url) else { return Proxies::direct() };
+            let Some(mut target) = ProxyTarget::parse(&p.url) else { return Proxies::unusable() };
             let password = p
                 .sealed_password
                 .as_deref()
