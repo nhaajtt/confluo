@@ -548,81 +548,89 @@ pub fn fuzz_list(data: &[u8]) {
 /// receiver's use of it returns, and every piece it counts as there is on the disk, whole.
 #[doc(hidden)]
 pub fn fuzz_lane(data: &[u8]) {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    rt.block_on(async {
-        let dir = std::env::temp_dir().join(format!("hand-fuzz-lane-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dir.join("p"))
-            .expect("file");
-        let offer = Offer::new("a.bin".into(), 3 << 20).expect("offer");
-        file.set_len(offer.size).expect("size");
-        let count = offer.count();
-        let run = Arc::new(Run {
-            code: Code::new([1; 16], vec!["127.0.0.1:9".parse().expect("address")]).expect("code"),
-            cfg: crypto::client_config().expect("config"),
-            offer: offer.clone(),
-            token: [2; 32],
-            pile: Mutex::new(Pile {
-                todo: (0..count).collect(),
-                flight: HashMap::new(),
-                have: vec![false; count as usize],
-                hashes: vec![[0; 32]; count as usize],
-                left: count,
-            }),
-            changed: Notify::new(),
-            writer: DiskWriter::start(file.try_clone().expect("clone"), RangeSet::new()),
-            done: AtomicU64::new(0),
-            lane_bytes: vec![AtomicU64::new(0)],
-            lane_alive: vec![std::sync::atomic::AtomicBool::new(true)],
-            depth: 6,
-            corrupt: std::sync::atomic::AtomicBool::new(false),
-            fatal: Mutex::new(None),
-        });
-        // Frames of the right shape, spoiled as the first bytes of the input say (a wrong index,
-        // a wrong hash, a cut), then the raw input: the lane meets both.
-        let mut input = Vec::new();
-        for want in 0..count {
-            let ctl = data.get(want as usize).copied().unwrap_or(0);
-            let len = offer.piece_len(want);
-            let seed = data.get(3..).filter(|d| !d.is_empty()).unwrap_or(&[0]);
-            let body: Vec<u8> = (0..len).map(|k| seed[k % seed.len()] ^ (k as u8)).collect();
-            let index = if ctl & 1 != 0 { want ^ (1 + u32::from(ctl >> 4)) } else { want };
-            let mut hash = *blake3::hash(&body).as_bytes();
-            if ctl & 2 != 0 {
-                hash[usize::from(ctl >> 2) % 32] ^= 1;
+    thread_local! {
+        static RT: tokio::runtime::Runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        static FILE: std::fs::File = {
+            let dir = std::env::temp_dir().join(format!("hand-fuzz-lane-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join("p"))
+                .expect("file");
+            f.set_len((1 << 20) + 10).expect("size");
+            f
+        };
+    }
+    RT.with(|rt| {
+        rt.block_on(async {
+            let file = FILE.with(|f| f.try_clone().expect("clone"));
+            // Two pieces: a whole one and a short one at the end.
+            let offer = Offer::new("a.bin".into(), (1 << 20) + 10).expect("offer");
+            let count = offer.count();
+            let run = Arc::new(Run {
+                code: Code::new([1; 16], vec!["127.0.0.1:9".parse().expect("address")]).expect("code"),
+                cfg: crypto::client_config().expect("config"),
+                offer: offer.clone(),
+                token: [2; 32],
+                pile: Mutex::new(Pile {
+                    todo: (0..count).collect(),
+                    flight: HashMap::new(),
+                    have: vec![false; count as usize],
+                    hashes: vec![[0; 32]; count as usize],
+                    left: count,
+                }),
+                changed: Notify::new(),
+                writer: DiskWriter::start(file.try_clone().expect("clone"), RangeSet::new()),
+                done: AtomicU64::new(0),
+                lane_bytes: vec![AtomicU64::new(0)],
+                lane_alive: vec![std::sync::atomic::AtomicBool::new(true)],
+                depth: 6,
+                corrupt: std::sync::atomic::AtomicBool::new(false),
+                fatal: Mutex::new(None),
+            });
+            // Frames of the right shape, spoiled as the first bytes of the input say (a wrong index,
+            // a wrong hash, a cut), then the raw input: the lane meets both.
+            let mut input = Vec::new();
+            for want in 0..count {
+                let ctl = data.get(want as usize).copied().unwrap_or(0);
+                let len = offer.piece_len(want);
+                let seed = data.get(3..).filter(|d| !d.is_empty()).unwrap_or(&[0]);
+                let body: Vec<u8> = (0..len).map(|k| seed[k % seed.len()] ^ (k as u8)).collect();
+                let index = if ctl & 1 != 0 { want ^ (1 + u32::from(ctl >> 4)) } else { want };
+                let mut hash = *blake3::hash(&body).as_bytes();
+                if ctl & 2 != 0 {
+                    hash[usize::from(ctl >> 2) % 32] ^= 1;
+                }
+                input.push(wire::PIECE);
+                input.extend_from_slice(&((36 + len) as u32).to_be_bytes());
+                input.extend_from_slice(&index.to_be_bytes());
+                input.extend_from_slice(&hash);
+                input.extend_from_slice(&body);
+                if ctl & 4 != 0 {
+                    input.truncate(input.len() - 1 - usize::from(ctl >> 3));
+                    break;
+                }
             }
-            input.push(wire::PIECE);
-            input.extend_from_slice(&((36 + len) as u32).to_be_bytes());
-            input.extend_from_slice(&index.to_be_bytes());
-            input.extend_from_slice(&hash);
-            input.extend_from_slice(&body);
-            if ctl & 4 != 0 {
-                input.truncate(input.len() - 1 - usize::from(ctl >> 3));
-                break;
+            input.extend_from_slice(data);
+            let mut io = super::send::FuzzIo::new(&input);
+            let _ = tokio::time::timeout(Duration::from_secs(2), serve_lane(&run, 0, &mut io)).await;
+            let durable = run.writer.sync().await.expect("sync");
+            for (i, hash) in verified(&run, None) {
+                let at = u64::from(i) * u64::from(offer.piece);
+                assert!(
+                    durable.contains(at, at + offer.piece_len(i) as u64),
+                    "piece {i} is counted, not written"
+                );
+                let mut buf = vec![0u8; offer.piece_len(i)];
+                super::read_exact_at(&file, &mut buf, at).expect("read");
+                assert_eq!(blake3::hash(&buf).as_bytes(), &hash, "piece {i} is not what was counted");
             }
-        }
-        input.extend_from_slice(data);
-        let mut io = super::send::FuzzIo::new(&input);
-        let _ = tokio::time::timeout(Duration::from_secs(2), serve_lane(&run, 0, &mut io)).await;
-        let durable = run.writer.sync().await.expect("sync");
-        for (i, hash) in verified(&run, None) {
-            let at = u64::from(i) * u64::from(offer.piece);
-            assert!(
-                durable.contains(at, at + offer.piece_len(i) as u64),
-                "piece {i} is counted, not written"
-            );
-            let mut buf = vec![0u8; offer.piece_len(i)];
-            super::read_exact_at(&file, &mut buf, at).expect("read");
-            assert_eq!(blake3::hash(&buf).as_bytes(), &hash, "piece {i} is not what was counted");
-        }
-        run.writer.close().await;
-        drop(file);
-        let _ = std::fs::remove_dir_all(&dir);
+            run.writer.close().await;
+        })
     });
 }
 

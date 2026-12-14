@@ -334,10 +334,15 @@ pub fn fuzz_requests(data: &[u8]) {
             new_shared(file, &meta, &offer, [4; 16]).expect("shared").0
         })
         .clone();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    rt.block_on(async {
-        let mut io = FuzzIo(data);
-        requests(&shared, &mut io).await;
+    thread_local! {
+        static RT: tokio::runtime::Runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    }
+    RT.with(|rt| {
+        rt.block_on(async {
+            let mut io = FuzzIo(data);
+            requests(&shared, &mut io).await;
+        });
     });
     // No piece is left counted after the connection ends.
     assert_eq!(shared.budget.available_permits(), MAX_INFLIGHT / BUDGET_UNIT);
