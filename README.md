@@ -25,15 +25,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-ff7a45" alt="MIT licence"></a>
 </p>
 
-![The Confluo window during a download: the list on the left, file map and live flow on the right](docs/app-dark.png)
+![The Confluo window during a download: three networks come in from the left, join, and fill two files on the right](docs/app-dark.png)
 
 ## Demo
 
-![A link is pasted, the download starts, and the live flow panel fills in](docs/demo.gif)
+![A link is pasted and three networks start to fill the file; a second link shares the current; Wi-Fi is cut off](docs/demo.gif)
 
-The same recording as a video: [`docs/demo.mp4`](docs/demo.mp4). It was captured from the real app
-downloading an 8 GiB file from the test server in this repository, which was set to serve
-38 MiB/s. The machine has one internet line, so one network is shown.
+The whole film: [`site/media/current.mp4`](site/media/current.mp4). It shows the app's own window with
+sample files and networks behind it, made by [`film/record.mjs`](film/record.mjs), so the speeds in it
+are examples. Measured speeds are under [Benchmarks](#benchmarks).
 
 ## What it does
 
@@ -53,13 +53,13 @@ downloading an 8 GiB file from the test server in this repository, which was set
 
 ## Screenshots
 
-| Live flow | Light theme |
+| One file, opened | Light theme |
 |---|---|
-| ![Live flow: each network is a thread running into one stream, with total, average and peak speed and a 60-second chart](docs/live-flow.png) | ![The same window in the light theme](docs/app-light.png) |
+| ![One file opened: where its data is being written, what holds it back, the last minute, and what each network brought](docs/one-file.png) | ![The same window in the light theme](docs/app-light.png) |
 
 The download page, [confluo.nhaajt.com](https://confluo.nhaajt.com):
 
-![The download page: install command, download button and a live flow illustration](docs/site.png)
+![The download page: install command and download button](docs/site.png)
 
 ## Install
 
@@ -124,6 +124,7 @@ installer, its SHA-256 and `install.ps1` with both filled in), ready to upload t
 | `extension/` | Browser extension (Manifest V3) |
 | `extension/test/` | Drives the unpacked extension in real Chromium and Firefox against the real app |
 | `site/` | Download page (English and Vietnamese) and the PowerShell install script |
+| `film/` | Records the film and pictures of the window, with sample files behind it |
 | `bench/` | Benchmark harness, kill-and-outage soak, results |
 | `scripts/check.sh` | Every check in one command (CI runs it too) |
 
@@ -270,11 +271,11 @@ file had the SHA-256 of an undisturbed download and nothing was left behind. 223
 fetched twice, about 19 MiB per kill: what arrived since the last journal write half a second
 earlier, plus what the server had already pushed into sockets.
 
-**Desktop app under load.** Five minutes at 20 MiB/s with the flow panel animating: memory of the
-whole process tree stayed between 407 and 465 MiB with no upward trend, the page's JavaScript heap
-was 5 MiB with 124 DOM nodes at the end. CPU: the engine process about 7% of one core, the WebView
-renderer and GPU processes together about 21% of one core (the animated flow drawing at 20 frames a
-second and four data updates a second). Frame times were not measured.
+**Desktop app under load.** Version 0.3.0, five minutes at 20 MiB/s with the lines running: memory of
+the whole process tree stayed between 414 and 466 MiB (440 on average in the first minute, 463 in the
+last), the page's JavaScript heap was 6 MiB with 57 DOM nodes at the end. CPU: the engine process about
+4% of one core, the WebView processes together about 15% of one core (the lines drawing some thirty
+frames a second and four data updates a second). Frame times were not measured.
 
 Not measured, and therefore not claimed:
 
@@ -327,8 +328,7 @@ Checked outside `cargo test`, by hand-run scripts in this round:
 - **macOS and Linux have only been checked by automated tests.** The engine builds and passes its
   tests on both in CI, and Linux was also run by hand under WSL2. Neither was tried on a machine
   with several real network interfaces, and the desktop app has only been built for Windows.
-- The installer is not code-signed, so Windows SmartScreen will warn. It installs the app only;
-  the `confluo` command-line program is not in it.
+- The installer is not code-signed, so Windows SmartScreen will warn.
 - The browser extension is not in any store; it is loaded unpacked.
 - The resume journal is not authenticated. Someone who can already write to your download folder
   could mark bytes of a partial file as done. A checksum, when there is one, still catches it.

@@ -147,8 +147,9 @@ void main() {
   float part = min(float(${COLS - 1}), floor(vAt.x * ${COLS}.));
   vec4 d = texelFetch(uMaps, ivec2(int(part), uRow), 0);
   float here = step(chance(vec2(line, part)) * .985 + .005, d.r) * step(.002, d.r);
-  // which network's colour a line has: as many lines as that network carried
-  float where = (line + .5) / lines, sum = 0.;
+  // which network's colour a line has: as many lines as that network carried;
+  // a file that is all here is one bar, divided along its length the same way
+  float where = uSolid > .5 ? vAt.x : (line + .5) / lines, sum = 0.;
   vec3 c = uInk[0];
   for (int i = 0; i < ${NETS}; i++) { if (where >= sum && uMix[i] > 0.) c = uInk[i]; sum += uMix[i]; }
   float gap = mix(.36, 0., uSolid);

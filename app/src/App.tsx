@@ -157,8 +157,9 @@ export default function App() {
         const el = root.querySelector(`[data-net="${CSS.escape(net.id)}"]`);
         const r = el?.getBoundingClientRect();
         const words = el?.querySelector(".words")?.getBoundingClientRect();
+        const valve = el?.matches(".limited, :hover, :focus-within") ? el.querySelector(".valve span")?.getBoundingClientRect() : undefined;
         const { rate } = netRate(net.id);
-        return { top: r?.top ?? side.top, height: r?.height ?? side.height, share: flowing ? rate / total : 0, rate, open: openness(net.id), on: net.on, label: { x: words?.x ?? 0, y: words?.y ?? 0, w: words?.width ?? 0, h: words?.height ?? 0 } };
+        return { top: r?.top ?? side.top, height: r?.height ?? side.height, share: flowing ? rate / total : 0, rate, open: openness(net.id), on: net.on, label: { x: words?.x ?? 0, y: words?.y ?? 0, w: Math.max(words?.right ?? 0, valve?.right ?? 0) - (words?.x ?? 0), h: Math.max(words?.bottom ?? 0, valve?.bottom ?? 0) - (words?.y ?? 0) } };
       }),
       files,
       field: { x: field.x, y: field.bottom, w: field.width },

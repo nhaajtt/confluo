@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 A new window
 - The whole window is the download: every network enters from the left as a band of lines, they join, and
@@ -9,6 +9,7 @@ A new window
 - Click a network to cut it off or let it back in, even in the middle of a download. The slider under it
   limits how fast it may go.
 - Click a file to open it where it stands: what holds the speed back, the last minute, what each network brought.
+  Once it is here, its bar stays divided by how much each network carried.
 - One field takes links, several links at once, mirrors, and a few words such as `pause all` or `limit 2m`.
 - When a server refuses a link, the window says why in plain words.
 - The choice of accent colour is gone. Dark and light stay.
