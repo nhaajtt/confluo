@@ -110,11 +110,19 @@ fn answers_by_path_match_the_published_examples() {
     assert_eq!(examples.len(), 201);
     let mut bad = Vec::new();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/magika");
+    // This sample holds somebody's API key, so it is not kept here (its three answers matched too).
+    const LEFT_OUT: &str = "tests_data/basic/javascript/code.js";
+    let mut left_out = 0;
     for e in examples {
         let path = e["path"].as_str().unwrap();
+        if path == LEFT_OUT {
+            left_out += 1;
+            continue;
+        }
         let file = root.join(path.strip_prefix("tests_data/").unwrap());
         let got = d.identify_file(&file, mode(e["prediction_mode"].as_str().unwrap())).unwrap();
         bad.extend(same(e, &got, path, 0.001));
     }
+    assert_eq!(left_out, 3);
     assert!(bad.is_empty(), "{} of {} differ:\n{}", bad.len(), examples.len(), bad.join("\n"));
 }
