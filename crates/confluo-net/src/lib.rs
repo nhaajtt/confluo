@@ -293,7 +293,11 @@ mod tests {
 
     /// A socket pinned to an interface must carry that interface's address as
     /// its source when it reaches a listener on the same interface.
+    ///
+    /// It listens on the real network cards, so Windows asks the person at the PC about the
+    /// firewall, once for every new build: it runs where nobody sits (CI), not by default.
     #[tokio::test]
+    #[ignore = "listens on the real network cards: Windows asks about the firewall; CI runs it"]
     async fn bound_connect_uses_interface_address() {
         let ifaces = usable_interfaces().unwrap();
         for iface in ifaces.iter().filter(|i| i.v4().is_some()) {

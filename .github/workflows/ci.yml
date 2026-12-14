@@ -26,6 +26,8 @@ jobs:
       # Files past 4 GiB: slow, so only where disk and time are plentiful.
       - if: matrix.os == 'ubuntu-latest'
         run: cargo test --release -p confluo-engine --test stress -- --ignored
+      - name: Real network cards
+        run: cargo test -p confluo-net -- --ignored
 
   app:
     runs-on: windows-latest
