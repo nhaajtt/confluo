@@ -1,5 +1,6 @@
 //! `confluo`: the download engine without a window. Used by scripts, tests and benchmarks.
 
+mod hand;
 mod path;
 
 use std::io::Write;
@@ -22,6 +23,7 @@ USAGE:
   confluo                 open the app
   confluo get <url> [mirror-url...] [options]
   confluo interfaces
+  confluo send <file> | confluo receive <code>   hand one file to another PC (see the README)
   confluo path add|remove   put this folder on your PATH, or take it off (the installer does)
 
 OPTIONS (get):
@@ -349,6 +351,8 @@ fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1);
     match argv.next().as_deref() {
         Some("interfaces") => interfaces(),
+        Some("send") => hand::send(argv.collect()),
+        Some("receive") => hand::receive(argv.collect()),
         Some("get") => match parse(argv) {
             Ok(args) => {
                 let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");

@@ -1,0 +1,228 @@
+//! Two real processes: `confluo send` and `confluo receive`, with pretend links between them.
+//! Everything on 127.0.0.x. The timed runs are `#[ignore]`d; run them on a quiet PC with
+//! `cargo test -p confluo-cli --release --test hand -- --ignored --nocapture`.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use confluo_engine::hand::Code;
+use confluo_testsrv::link::Link;
+
+fn exe() -> &'static str {
+    env!("CARGO_BIN_EXE_confluo")
+}
+
+fn write_file(path: &Path, size: u64) {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut left = size;
+    while left > 0 {
+        for b in chunk.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        let n = left.min(chunk.len() as u64) as usize;
+        f.write_all(&chunk[..n]).unwrap();
+        left -= n as u64;
+    }
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    let (mut x, mut y) = (std::fs::File::open(a).unwrap(), std::fs::File::open(b).unwrap());
+    let (mut p, mut q) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = std::io::Read::read(&mut x, &mut p).unwrap();
+        if n == 0 {
+            return std::io::Read::read(&mut y, &mut q).unwrap() == 0;
+        }
+        if std::io::Read::read_exact(&mut y, &mut q[..n]).is_err() || p[..n] != q[..n] {
+            return false;
+        }
+    }
+}
+
+struct Sender {
+    child: Child,
+    code: Code,
+}
+
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_sender(file: &Path, on: &[&str]) -> Sender {
+    let mut cmd = Command::new(exe());
+    cmd.arg("send").arg(file);
+    for o in on {
+        cmd.args(["--on", o]);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut code = None;
+    let mut line = String::new();
+    while code.is_none() {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "sender ended before it showed a code");
+        if let Some(c) = line.strip_prefix("Code: ") {
+            code = Some(Code::parse(c.trim()).unwrap());
+        }
+    }
+    // Keep reading so that the sender never blocks on a full pipe.
+    std::thread::spawn(move || for _ in out.lines() {});
+    Sender { child, code: code.unwrap() }
+}
+
+fn start_receiver(code: &Code, dir: &Path, from: &[&str]) -> Child {
+    let mut cmd = Command::new(exe());
+    cmd.arg("receive").arg(code.to_text()).args(["-o"]).arg(dir).arg("--yes");
+    for f in from {
+        cmd.args(["--from", f]);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap()
+}
+
+#[test]
+fn two_processes_hand_over_a_file_byte_exact() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file: PathBuf = src.path().join("holiday.bin");
+    write_file(&file, 9 * 1024 * 1024 + 77);
+    let mut s = start_sender(&file, &["127.0.0.1", "127.0.0.2"]);
+    let mut r = start_receiver(&s.code, dst.path(), &["127.0.0.1"]);
+    assert!(r.wait().unwrap().success());
+    assert!(s.child.wait().unwrap().success(), "the sender ends with success only when every piece verified");
+    assert!(same(&file, &dst.path().join("holiday.bin")));
+    assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_used_code_cannot_be_used_again_and_the_wrong_code_fails() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = src.path().join("a.bin");
+    write_file(&file, 3 << 20);
+    let mut s = start_sender(&file, &["127.0.0.1"]);
+    // A code with one character changed is refused by its check before anything is sent.
+    let t = s.code.to_text();
+    let mut bad = t.clone().into_bytes();
+    bad[0] = if bad[0] == b'2' { b'3' } else { b'2' };
+    let out =
+        Command::new(exe()).args(["receive", &String::from_utf8(bad).unwrap(), "--yes"]).output().unwrap();
+    assert!(!out.status.success());
+    let mut r = start_receiver(&s.code, dst.path(), &[]);
+    assert!(r.wait().unwrap().success());
+    assert!(s.child.wait().unwrap().success());
+    let again = start_receiver(&s.code, dst.path(), &[]).wait().unwrap();
+    assert!(!again.success(), "the offer is over, nobody answers");
+}
+
+/// Sender on two addresses, a pretend link in front of each; returns seconds, or None if it failed.
+fn linked_run(
+    size: u64,
+    rates: [Option<u64>; 2],
+    cut_fast_at: Option<f64>,
+    cut_both_at: Option<f64>,
+) -> (Option<f64>, bool) {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = src.path().join("big.bin");
+    write_file(&file, size);
+    let s = start_sender(&file, &["127.0.0.1", "127.0.0.2"]);
+    let d = Duration::from_millis(10);
+    let (a, b) = rt.block_on(async {
+        (
+            Link::start("127.0.0.11".parse().unwrap(), s.code.addrs()[0], rates[0], d).await,
+            Link::start("127.0.0.12".parse().unwrap(), s.code.addrs()[1], rates[1], d).await,
+        )
+    });
+    let code = s.code.with_addrs(vec![a.addr, b.addr]).unwrap();
+    let started = Instant::now();
+    let mut r = start_receiver(&code, dst.path(), &["127.0.0.21"]);
+    let mut cut_done = (false, false);
+    let status = loop {
+        if let Some(st) = r.try_wait().unwrap() {
+            break st;
+        }
+        let t = started.elapsed().as_secs_f64();
+        if !cut_done.0 && cut_fast_at.is_some_and(|c| t > c) {
+            a.cut();
+            cut_done.0 = true;
+        }
+        if !cut_done.1 && cut_both_at.is_some_and(|c| t > c) {
+            a.cut();
+            b.cut();
+            cut_done.1 = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let secs = started.elapsed().as_secs_f64();
+    let exact = status.success() && same(&file, &dst.path().join("big.bin"));
+    (status.success().then_some(secs), exact)
+}
+
+#[test]
+#[ignore = "timed: run alone on a quiet PC"]
+fn numbers_shares_of_the_sum() {
+    let mib = 1024.0 * 1024.0;
+    for run in 1..=5 {
+        let (t, exact) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, None);
+        let t = t.unwrap();
+        println!(
+            "run {run}: 64 MiB over 4+2 MiB/s in {t:.1} s = {:.2} MiB/s = {:.0} % of the sum, byte exact {exact}",
+            64.0 / t,
+            64.0 / t / 6.0 * 100.0
+        );
+        assert!(exact);
+        let _ = mib;
+    }
+    // Fast link cut at 6 s.
+    let (t, exact) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], Some(6.0), None);
+    let t = t.unwrap();
+    // Done by the cut at the rate of both links; the rest at the slow link's.
+    let rest = (64.0f64 - 6.0 * 6.0 * 0.9).max(0.0) / 2.0;
+    println!(
+        "cut at 6 s: done in {t:.1} s, byte exact {exact}; the slow link needs about {rest:.1} s for what is left, so {:.2} times",
+        (t - 6.0) / rest
+    );
+    assert!(exact);
+    // Both cut at 6 s: an error within 10 s.
+    let (t, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, Some(6.0));
+    println!(
+        "both cut at 6 s: {}",
+        t.map_or("ended with an error".to_string(), |t| format!("finished in {t:.1} s (not cut)"))
+    );
+}
+
+#[test]
+#[ignore = "timed: run alone on a quiet PC"]
+fn numbers_unlimited_loopback() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = src.path().join("huge.bin");
+    write_file(&file, 2048 << 20);
+    let s = start_sender(&file, &["127.0.0.1", "127.0.0.2"]);
+    let started = Instant::now();
+    let mut r = start_receiver(&s.code, dst.path(), &["127.0.0.1"]);
+    assert!(r.wait().unwrap().success());
+    let secs = started.elapsed().as_secs_f64();
+    println!("2 GiB unlimited on loopback: {secs:.2} s = {:.0} MiB/s", 2048.0 / secs);
+    assert!(same(&file, &dst.path().join("huge.bin")));
+}
+
+/// Nothing starts a hand over but the person: the browser bridge has no way to the engine at all
+/// (it does not depend on it), and the app's door for links offers only links.
+#[test]
+fn the_browser_bridge_cannot_start_a_hand_over() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let manifest = std::fs::read_to_string(root.join("confluo-bridge/Cargo.toml")).unwrap();
+    assert!(!manifest.contains("confluo-engine"), "the bridge must not reach the engine");
+    let src = std::fs::read_to_string(root.join("confluo-bridge/src/lib.rs")).unwrap();
+    assert!(!src.contains("hand::") && !src.contains("confluo_engine"));
+    // The only thing the bridge hands on is a link, and only a web link.
+    assert!(src.contains("http") && src.contains("https"));
+}
