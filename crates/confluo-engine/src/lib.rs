@@ -12,6 +12,7 @@ pub mod hash;
 pub mod http;
 pub mod journal;
 pub mod kind;
+mod kind_net;
 pub mod limit;
 pub mod link;
 pub mod lookalike;

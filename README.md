@@ -402,18 +402,19 @@ one, a spreadsheet that is really a zip, a wrong guess among documents stay sile
 unpacked, nothing is run, nothing leaves the computer, and it is not a verdict on whether a file is
 harmful: Windows' own scanner does that.
 
-How: Google's Magika model (Apache-2.0, 3.16 MB, SHA-256 `fe2d2eb4...`) is part of the program and runs
-on the processor through `tract`. It is loaded the first time a finished file has such a name (about
-7 ms) and costs about 25 ms per file. It makes the program larger: the release build of the
-command-line program grows from 5,632,000 to 27,355,648 bytes (the model is 3.16 MB, the rest is the
-`tract` runtime, which carries every operation it knows).
-The model's makers publish the answers of their own program for a set of examples; this runtime meets
-them: features 9,261 of 9,261 exactly, 201 of 201 answers for files, 141 of 141 answers for contents
-(labels exactly, scores within 0.001 except one input of 8 bytes, which is within 0.0015); the
-test is `crates/confluo-engine/tests/magika_ref.rs`. Spoken only when the model is at least 95 %
+How: Google's Magika model (Apache-2.0, 3.1 MB of numbers, SHA-256 `a57bf3f1...`, made from the
+makers' ONNX file with `scripts/kind-weights.py`) is part of the program, and its arithmetic is written
+out in `crates/confluo-engine/src/kind_net.rs` (about 200 lines, no other library, no unsafe code). It is
+loaded the first time a finished file has such a name (2 to 4 ms) and costs about 18 ms per file (189 files
+read and judged in one run, main lane of a busy machine). It makes the program larger: the release build of the
+command-line program grows from 5,632,000 to 8,873,984 bytes, of which 3.14 MB is the model's numbers.
+The model's makers publish the answers of their own program for a set of examples; this arithmetic meets
+them: features 9,261 of 9,261 exactly, 198 of 198 answers for files (three more belong to a sample file that
+holds somebody's key and is not kept here), 141 of 141 answers for contents (labels exactly, scores
+within 0.001); the test is `crates/confluo-engine/tests/magika_ref.rs`. Spoken only when the model is at least 95 %
 sure.
 
-Measured with `scripts/kind-eval.sh`: on 20,527 ordinary files with their usual names (490 extensions;
+Measured with `scripts/kind-eval.sh`: on 20,539 ordinary files with their usual names (490 extensions;
 the installed Python 3.12 and 3.13, the Rust toolchain and its crate sources, Git for Windows and Node.js,
 read only), of which 541 carry a name that could speak (png, svg, gif, jpg, zip, gz, pdf, ico, webp, tif,
 bmp and more), nothing was said: 0 false alarms. On a made-up set of 189 harmless files in 27

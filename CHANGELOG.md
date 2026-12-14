@@ -3,7 +3,7 @@
 ## Unreleased
 
 Is it what it says?
-- A finished file that is a program behind the name of a picture, a document, an archive or a film (`invoice.pdf` that is a Windows program) is named in one sentence under the file, and "Show in folder" asks once before it goes on. It is not a verdict on harm, archives are not unpacked and nothing is run. 0 false alarms on 20,527 ordinary files (541 of them with a name that could speak); 135 of 189 made-up mislabelled files found. The file type model (Magika, 3.16 MB) is part of the program and loaded only for such files.
+- A finished file that is a program behind the name of a picture, a document, an archive or a film (`invoice.pdf` that is a Windows program) is named in one sentence under the file, and "Show in folder" asks once before it goes on. It is not a verdict on harm, archives are not unpacked and nothing is run. 0 false alarms on 20,539 ordinary files (541 of them with a name that could speak); 135 of 189 made-up mislabelled files found. The file type model (Magika, 3.1 MB of numbers) is part of the program, run by about 200 lines of its own arithmetic instead of a general model runtime, and loaded only for such files; the program is 3.2 MB larger (5,632,000 to 8,873,984 bytes for the command-line program), and it gives the same results as before (0 false alarms in 20,539 files, 135 of 189 finds).
 - An address written with letters of other alphabets to read like a well-known name is named under the finished file; honest names in any alphabet are left alone.
 
 Proof of what you got

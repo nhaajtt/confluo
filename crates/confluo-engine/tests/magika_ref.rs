@@ -94,10 +94,7 @@ fn answers_by_content_match_the_published_examples() {
     for (i, e) in examples.iter().enumerate() {
         let content = bytes(&e["content_base64"]);
         let got = d.identify(&mut &content[..], mode(e["prediction_mode"].as_str().unwrap())).unwrap();
-        // One input is not met within 0.001: the 8 bytes 0, 1 ... 7, which the makers' program scores
-        // 0.31422 and this runtime 0.31283 (both leave it "unknown", the label is the same).
-        let tolerance = if content == [0, 1, 2, 3, 4, 5, 6, 7] { 0.0015 } else { 0.001 };
-        bad.extend(same(e, &got, &format!("by content {i}"), tolerance));
+        bad.extend(same(e, &got, &format!("by content {i}"), 0.001));
     }
     assert!(bad.is_empty(), "{} of {} differ:\n{}", bad.len(), examples.len(), bad.join("\n"));
 }

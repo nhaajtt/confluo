@@ -1,6 +1,6 @@
 //! What a file is, from its bytes: the Magika model (Apache-2.0, see `assets/magika/LICENSE`) run on
-//! the processor with `tract`. The model, its settings and its table of file types are part of the
-//! program; the model is checked against its SHA-256 before it is used. Nothing is started, nothing
+//! the processor by the arithmetic in `kind_net`. The model's numbers, its settings and its table of
+//! file types are part of the program; the numbers are checked against their SHA-256 before use. Nothing is started, nothing
 //! is unpacked, nothing is sent anywhere. Loaded only when a file is finished and not before.
 
 use std::collections::HashMap;
@@ -8,12 +8,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::kind_net::Net;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tract_onnx::prelude::*;
 
-const MODEL: &[u8] = include_bytes!("../assets/magika/model.onnx");
-const MODEL_SHA256: &str = "fe2d2eb49c5f88a9e0a6c048e15d6ffdf86235519c2afc535044de433169ec8c";
+const WEIGHTS: &[u8] = include_bytes!("../assets/magika/weights.bin");
+const WEIGHTS_SHA256: &str = "a57bf3f119dc81e7584e41951f2d78487fd418320f59d6cf5dab09555f3e9ead";
 const CONFIG: &str = include_str!("../assets/magika/config.min.json");
 const KB: &str = include_str!("../assets/magika/content_types_kb.min.json");
 
@@ -152,7 +152,7 @@ pub fn features(
 pub struct Detector {
     cfg: Settings,
     kb: HashMap<String, Info>,
-    plan: std::sync::Arc<TypedRunnableModel>,
+    net: Net,
 }
 
 static SHARED: OnceLock<Result<Detector, String>> = OnceLock::new();
@@ -167,25 +167,18 @@ impl Detector {
     }
 
     pub fn load() -> Result<Self, KindError> {
-        let sum = Sha256::digest(MODEL).iter().map(|b| format!("{b:02x}")).collect::<String>();
-        if sum != MODEL_SHA256 {
+        let sum = Sha256::digest(WEIGHTS).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if sum != WEIGHTS_SHA256 {
             return Err(KindError::Model);
         }
         let cfg: Settings = serde_json::from_str(CONFIG).map_err(|e| KindError::Start(e.to_string()))?;
         let kb: HashMap<String, Info> =
             serde_json::from_str(KB).map_err(|e| KindError::Start(e.to_string()))?;
-        let size = cfg.beg_size + cfg.mid_size + cfg.end_size;
-        // Run as it is imported, without tract's graph optimiser: its fused fast kernels (tanh, exp,
-        // reciprocal square root) moved scores by up to 0.006 from the makers' on near-empty inputs.
-        let build = || -> TractResult<_> {
-            let typed = tract_onnx::onnx()
-                .model_for_read(&mut &MODEL[..])?
-                .with_input_fact(0, InferenceFact::dt_shape(i32::datum_type(), tvec![1, size]))?
-                .into_typed()?;
-            typed.into_runnable()
-        };
-        let plan = build().map_err(|e| KindError::Start(e.to_string()))?;
-        Ok(Self { cfg, kb, plan })
+        if cfg.beg_size + cfg.mid_size + cfg.end_size != 2048 || cfg.target_labels_space.len() != 214 {
+            return Err(KindError::Start("the settings do not fit the model".into()));
+        }
+        let net = Net::from_bytes(WEIGHTS).map_err(KindError::Start)?;
+        Ok(Self { cfg, kb, net })
     }
 
     /// Whether files of this model label are text.
@@ -224,16 +217,7 @@ impl Detector {
             return Ok(ruled(if text { "txt" } else { "unknown" }, "undefined"));
         }
         let all: Vec<i32> = f.beg.iter().chain(&f.end).copied().collect();
-        let input = tract_ndarray::Array2::from_shape_vec((1, all.len()), all)
-            .map_err(|e| KindError::Start(e.to_string()))?;
-        let out =
-            self.plan.run(tvec!(Tensor::from(input).into())).map_err(|e| KindError::Start(e.to_string()))?;
-        let scores: Vec<f32> = out[0]
-            .to_plain_array_view::<f32>()
-            .map_err(|e| KindError::Start(e.to_string()))?
-            .iter()
-            .copied()
-            .collect();
+        let scores = self.net.run(&all).map_err(KindError::Start)?;
         Ok(self.judge(&scores, mode))
     }
 

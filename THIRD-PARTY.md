@@ -15,9 +15,8 @@ versions are pinned in `Cargo.lock` and `app/pnpm-lock.yaml`.
 | webpki-roots (Mozilla CA list) | CDLA-Permissive-2.0 |
 | socket2, libc, url, serde, serde_json, thiserror, base64, percent-encoding, sha2, sha1, md-5 | MIT / Apache-2.0 |
 | windows-sys | MIT / Apache-2.0 |
-| tract-onnx and the tract crates it needs (runs the file type model on the processor) | MIT / Apache-2.0 |
 | idna (reads internationalised host names) | MIT / Apache-2.0 |
-| Magika `standard_v3_3` model, its settings and its table of file types by Google (`crates/confluo-engine/assets/magika`, licence beside it; SHA-256 fe2d2eb49c5f88a9e0a6c048e15d6ffdf86235519c2afc535044de433169ec8c) | Apache-2.0 |
+| Magika `standard_v3_3` model, its settings and its table of file types by Google (`crates/confluo-engine/assets/magika`, licence beside it; the numbers are in `weights.bin`, made from the makers' `model.onnx` by `scripts/kind-weights.py`; SHA-256 of the ONNX file fe2d2eb49c5f88a9e0a6c048e15d6ffdf86235519c2afc535044de433169ec8c) | Apache-2.0 |
 | Tauri and its plugins | MIT / Apache-2.0 |
 | SolidJS | MIT |
 | Archivo typeface | SIL Open Font License 1.1 |
