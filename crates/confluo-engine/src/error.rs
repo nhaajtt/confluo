@@ -27,6 +27,11 @@ pub enum Error {
     Disk(io::Error),
     #[error("not enough free space: need {need} bytes, {free} available")]
     DiskFull { need: u64, free: u64 },
+    /// The drive's file system cannot hold one file this large (FAT32 stops below 4 GiB).
+    #[error(
+        "this drive cannot hold one file of {size} bytes (FAT32 stops below 4 GiB); choose a folder on another drive"
+    )]
+    TooBigForDrive { size: u64 },
     #[error("the file does not match its checksum: expected {expected}, got {actual}")]
     Integrity {
         expected: String,

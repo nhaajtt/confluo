@@ -36,6 +36,13 @@ use paths::*;
 use samples::*;
 pub use types::*;
 
+/// Whether the wall clock moved so far past one tick that the machine was probably
+/// suspended (or the clock was set forward). A clock set backwards, or a small step,
+/// is nothing. Either way only the connections are renewed; no data is touched.
+fn suspended(last: SystemTime, now: SystemTime, tick: Duration) -> bool {
+    now.duration_since(last).is_ok_and(|d| d > tick + Duration::from_secs(5))
+}
+
 /// Stand-in end offset while the size of a file is not known.
 const UNKNOWN_END: u64 = u64::MAX / 4;
 const SAMPLE_LEN: u64 = 4096;
@@ -688,7 +695,18 @@ pub async fn download(
             return Err(Error::DiskFull { need, free });
         }
     }
-    let file = disk::open_part(&paths.part, size, fresh).map_err(Error::Disk)?;
+    let file = match disk::open_part(&paths.part, size, fresh) {
+        Ok(file) => file,
+        Err(e) => {
+            if let Some(size) = size.filter(|s| disk::too_large_for_drive(&e, *s)) {
+                if fresh {
+                    let _ = std::fs::remove_file(&paths.part);
+                }
+                return Err(Error::TooBigForDrive { size });
+            }
+            return Err(Error::Disk(e));
+        }
+    };
     let writer = DiskWriter::start(file, done.clone());
     let pending = match size {
         Some(size) => done.complement(size),
@@ -919,7 +937,7 @@ pub async fn download(
         // ---- Housekeeping, once per tick. ----
         let now = Instant::now();
         let wall = SystemTime::now();
-        let slept = wall.duration_since(last_wall).is_ok_and(|d| d > cfg.tick + Duration::from_secs(5));
+        let slept = suspended(last_wall, wall, cfg.tick);
         last_wall = wall;
         if slept {
             // The machine was suspended: every socket is dead whatever TCP still believes.
@@ -1276,7 +1294,11 @@ pub async fn download(
             }
             // The name was free when the download started; it may not be any more, and
             // another program may take it this very moment. The move never replaces.
-            let dest = disk::place_new(&paths.part, &spec.dir, &paths.name).map_err(Error::Disk)?;
+            let (from, dir, name) = (paths.part.clone(), spec.dir.clone(), paths.name.clone());
+            let dest = tokio::task::spawn_blocking(move || disk::place_new(&from, &dir, &name))
+                .await
+                .map_err(|e| Error::Disk(std::io::Error::other(e)))?
+                .map_err(Error::Disk)?;
             disk::mark_from_internet(&dest, &primary.url);
             journal::remove(&paths.journal);
             Ok(Outcome::Completed { path: dest, size: total })
@@ -1298,5 +1320,33 @@ pub async fn download(
             }
             stop.map(|_| Outcome::Paused)
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_big_step_forward_counts_as_a_suspend() {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let tick = Duration::from_millis(50);
+        assert!(!suspended(t, t + Duration::from_millis(60), tick));
+        assert!(!suspended(t, t - Duration::from_secs(3600), tick), "a clock set back is not a suspend");
+        assert!(!suspended(t, t - Duration::from_secs(1), tick));
+        assert!(suspended(t, t + Duration::from_secs(3600), tick));
+    }
+
+    /// A server's `Retry-After` date against a clock that is wrong in either direction never
+    /// makes a download wait more than the cap, nor wrap around.
+    #[test]
+    fn a_wrong_clock_cannot_stretch_a_retry_after() {
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        for now in [0, 784_111_777, 1_800_000_000, u64::MAX / 2, u64::MAX] {
+            let d = crate::http::parse_retry_after(date, now).unwrap();
+            assert!(d <= Duration::from_secs(120), "{now}: {d:?}");
+        }
+        let future = "Fri, 31 Dec 9999 23:59:59 GMT";
+        assert!(crate::http::parse_retry_after(future, 1_800_000_000).unwrap() <= Duration::from_secs(120));
     }
 }

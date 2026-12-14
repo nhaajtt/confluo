@@ -172,6 +172,18 @@ impl DiskWriter {
     }
 }
 
+/// Whether another program is in the way for now. Windows says "access denied" when the
+/// file to be replaced is held open, and "sharing violation" (32) or "lock violation"
+/// (33) when the file to be moved is.
+fn held_by_another(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+}
+
+/// How long a finished download waits for a program that still holds it open: a virus
+/// scanner may need seconds for a large file that was just written.
+const FINISH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Moves `from` over `to`, trying again for a moment when the move is refused.
 ///
 /// On Windows a file cannot be replaced or renamed while another program holds it
@@ -185,10 +197,7 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    && waited < std::time::Duration::from_secs(2) =>
-            {
+            Err(e) if held_by_another(&e) && waited < std::time::Duration::from_secs(2) => {
                 std::thread::sleep(wait);
                 waited += wait;
                 wait = (wait * 2).min(std::time::Duration::from_millis(100));
@@ -230,7 +239,7 @@ fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Moves the finished part file into `dir` as `name`, or as `name (1)`, `name (2)`, ...
 /// when the name is taken, also when it was taken a moment ago by someone else. Never
-/// replaces a file. Returns where the file went.
+/// replaces a file. Returns where the file went. May wait, so not for an async task.
 pub fn place_new(from: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     let mut wait = std::time::Duration::from_millis(2);
     let mut waited = std::time::Duration::ZERO;
@@ -240,11 +249,8 @@ pub fn place_new(from: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
         match move_no_replace(from, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && taken < 1000 => taken += 1,
-            // Held open by a scanner for a moment, as in `replace_file`.
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    && waited < std::time::Duration::from_secs(2) =>
-            {
+            // Held open by a scanner, as in `replace_file`.
+            Err(e) if held_by_another(&e) && waited < FINISH_PATIENCE => {
                 std::thread::sleep(wait);
                 waited += wait;
                 wait = (wait * 2).min(std::time::Duration::from_millis(100));
@@ -351,6 +357,17 @@ fn reserve(file: &File, size: u64) -> io::Result<()> {
         }
     }
     file.set_len(size)
+}
+
+/// Whether a failed attempt to make the file this long means the file system cannot
+/// hold a file that size (FAT32 below 4 GiB), as opposed to a full or broken disk.
+pub fn too_large_for_drive(e: &io::Error, size: u64) -> bool {
+    // FAT32 on Windows answers ERROR_INVALID_PARAMETER (87), which has other causes too,
+    // so it counts only for a size FAT32 cannot hold.
+    e.kind() == io::ErrorKind::FileTooLarge
+        || (cfg!(windows)
+            && (e.raw_os_error() == Some(223)
+                || (e.raw_os_error() == Some(87) && size >= u64::from(u32::MAX))))
 }
 
 /// Free bytes on the volume holding `path`, when the OS can tell.

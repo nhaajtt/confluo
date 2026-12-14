@@ -25,14 +25,24 @@ fn copy_golden(state: &Path, files: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn state_written_by_0_3_0_resumes_byte_exact() {
-    let Ok(srv) = Server::start(
-        ([127, 0, 0, 1], PORT).into(),
-        Behavior { size: SIZE, seed: 4242, ..Default::default() },
-    )
-    .await
-    else {
-        eprintln!("port {PORT} is taken; this test needs it because the recorded links name it");
-        return;
+    // The recorded links name this port (the journal holds a digest of the link), so it
+    // cannot move. Another program holding it makes the test wait, then fail: it must
+    // never pass without having tested anything.
+    let mut tries = 0;
+    let srv = loop {
+        match Server::start(
+            ([127, 0, 0, 1], PORT).into(),
+            Behavior { size: SIZE, seed: 4242, ..Default::default() },
+        )
+        .await
+        {
+            Ok(srv) => break srv,
+            Err(e) => {
+                tries += 1;
+                assert!(tries < 100, "port {PORT} stayed taken for 10 s ({e}); free it and run again");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
     };
     let state = tempfile::tempdir().unwrap();
     let files = tempfile::tempdir().unwrap();
