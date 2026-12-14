@@ -51,4 +51,5 @@ fn near_valid_records_and_lists_are_read_or_refused_never_trusted() {
 fn inputs_found_by_the_fuzzers() {
     f::dates_and_ranges(b"0,2 sep-21011102122121-6:9:0-GMT\xc2\x85");
     f::links(b"ws:oJ:\xff\xff@R?\xab\xab\x00\x85\xab@[");
+    f::links(b"M://05938:\x9d@53\xff\xff\xff?\xf0\xff=\xd0/");
 }

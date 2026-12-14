@@ -86,12 +86,15 @@ pub fn links(data: &[u8]) {
     let t = text(data);
     let shown = link::redact_text(&t);
     assert!(shown.len() <= t.len() * 4 + 64, "{} -> {}", t.len(), shown.len());
-    if let Ok(u) = url::Url::parse(t.trim())
-        && let Some(pw) = u.password().filter(|p| p.len() >= 4)
-    {
-        // The same bytes may legitimately sit in the query; only the part before it counts.
-        let before_query = shown.split(['?', '#']).next().unwrap_or("");
-        assert!(!before_query.contains(pw), "{t} -> {shown}");
+    // Judged by reading the shown link again, not by looking for the secret's letters: the
+    // same letters may stand in the host or the query of their own right.
+    if let Ok(u) = url::Url::parse(&shown) {
+        assert!(u.password().is_none(), "{t} -> {shown}");
+        assert!(matches!(u.username(), "" | link::MASK), "{t} -> {shown}");
+        // Only links the program takes: other schemes have their own rules for `/.`.
+        if matches!(u.scheme(), "http" | "https") {
+            assert_eq!(link::redact(&u), shown, "hiding twice must change nothing: {t}");
+        }
     }
 }
 
