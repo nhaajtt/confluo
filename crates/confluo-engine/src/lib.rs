@@ -8,6 +8,7 @@ pub mod error;
 pub mod fuzz_proof;
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod hand;
 pub mod hash;
 pub mod http;
 pub mod journal;

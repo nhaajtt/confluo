@@ -1,0 +1,823 @@
+//! The receiver: dials the addresses in the code, proves the secret, shows the offer, takes pieces.
+//!
+//! Everything that arrives is checked before it is used: the offer against its limits, each piece
+//! against its own hash (and its index against the request it answers), the whole against the
+//! hash over all piece hashes, which the sender checks too. Nothing a sender says is used as a path:
+//! the name goes through the cleaner the downloads use, and the file is made in the folder the
+//! person chose, never over a file that is there.
+//!
+//! Limits here: reaching the sender [`REACH_TIME`]; one piece frame as large as the offer's piece
+//! size and not larger; [`MAX_DEPTH`] requests on a connection; a dead connection after
+//! [`LINK_IDLE`], and a lane gives up after [`LANE_RETRY`] without a connection.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::{Notify, watch};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
+
+use super::crypto::{self, Role};
+use super::wire::{self, Frame, Offer, WireError};
+use super::{Code, Error, Result, same_bytes};
+use super::{LINK_IDLE, MAX_CONNECTIONS, MAX_DEPTH, PROOF_TIME, REACH_TIME, STALL};
+use crate::disk::{self, DiskWriter};
+use crate::name;
+use crate::ranges::RangeSet;
+
+/// A lane gives up when it has had no connection for this long.
+pub const LANE_RETRY: Duration = Duration::from_secs(4);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const LIST_MAGIC: &[u8; 5] = b"CHND\x01";
+
+/// Which of this PC's networks a connection leaves through.
+#[derive(Debug, Clone)]
+pub enum Via {
+    /// Let the system choose.
+    Default,
+    /// From this local address (tests; one 127.0.0.x for each pretend network).
+    Source(IpAddr),
+    /// Pinned to one network interface.
+    Interface(confluo_net::BindSpec),
+}
+
+impl Via {
+    pub fn label(&self) -> String {
+        match self {
+            Via::Default => "system".into(),
+            Via::Source(ip) => ip.to_string(),
+            Via::Interface(b) => b.name.clone(),
+        }
+    }
+
+    fn supports(&self, to: &SocketAddr) -> bool {
+        match self {
+            Via::Default => true,
+            Via::Source(ip) => ip.is_ipv4() == to.is_ipv4(),
+            Via::Interface(b) => b.supports(to),
+        }
+    }
+}
+
+pub struct ReceiveOptions {
+    pub dir: PathBuf,
+    pub via: Vec<Via>,
+    /// Connections for each pair of networks.
+    pub lanes: usize,
+    pub progress: Option<watch::Sender<Progress>>,
+    pub cancel: Option<watch::Receiver<bool>>,
+    #[doc(hidden)]
+    pub client: Option<Arc<ClientConfig>>,
+}
+
+impl ReceiveOptions {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, via: vec![Via::Default], lanes: 2, progress: None, cancel: None, client: None }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LaneInfo {
+    pub network: String,
+    pub address: String,
+    pub bytes: u64,
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Progress {
+    pub total: u64,
+    pub done: u64,
+    pub lanes: Vec<LaneInfo>,
+}
+
+/// What the person is shown before saying yes: the cleaned name, never the raw one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub name: String,
+    pub size: u64,
+    pub pieces: u32,
+    /// Free bytes in the folder, if the system says.
+    pub free: Option<u64>,
+    /// What the name claims the file is ("a picture"), if it claims anything.
+    pub claims: Option<&'static str>,
+    /// What the check after arrival will do.
+    pub check: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Accept,
+    Decline,
+}
+
+#[derive(Debug, Clone)]
+pub struct Received {
+    pub path: PathBuf,
+    pub size: u64,
+    /// What was and was not checked, in a sentence.
+    pub record: String,
+    /// Set when the file is a program behind the name of a picture, document, archive or film.
+    pub contradiction: Option<String>,
+    /// The key exchange the connections used.
+    pub group: String,
+}
+
+pub const CHECK_WORDS: &str = "When it has arrived, Confluo looks inside the file and tells you if it is not what its name says. \
+It is marked as coming from another PC, so Windows asks before running it.";
+pub const RECORD: &str = "Came from another PC by Hand over. Every piece matched what the sender read from its file; \
+nobody's signature checked who made the file.";
+
+/// The name that is safe to create, whatever the sender wrote.
+pub fn clean_name(raw: &str) -> String {
+    name::sanitize(raw)
+}
+
+pub(super) enum Dial {
+    /// Not reached: no route, refused, timed out.
+    Reach,
+    /// Reached, but the proof, the key exchange or the answer was not right.
+    Refused,
+}
+
+pub(super) type Client = tokio_rustls::client::TlsStream<TcpStream>;
+
+pub(super) struct Pair {
+    pub via: Via,
+    pub addr: SocketAddr,
+}
+
+async fn tcp(via: &Via, to: SocketAddr) -> std::io::Result<TcpStream> {
+    match via {
+        Via::Default => confluo_net::connect(None, to, CONNECT_TIMEOUT).await,
+        Via::Interface(b) => confluo_net::connect(Some(b), to, CONNECT_TIMEOUT).await,
+        Via::Source(ip) => {
+            let socket = confluo_net::bound_socket(None, &to)?;
+            socket.bind(&SocketAddr::new(*ip, 0).into())?;
+            let socket = TcpSocket::from_std_stream(socket.into());
+            tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(to))
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+        }
+    }
+}
+
+/// One connection: TCP, TLS 1.3 with the hybrid key exchange, the proof both ways. `token` is
+/// `None` for the first connection of the transfer; it returns the token the sender gave.
+pub(super) async fn dial(
+    pair: &Pair,
+    code: &Code,
+    cfg: &Arc<ClientConfig>,
+    token: Option<[u8; 32]>,
+) -> std::result::Result<(Client, [u8; 32]), Dial> {
+    let stream = tcp(&pair.via, pair.addr).await.map_err(|_| Dial::Reach)?;
+    let name = crypto::dns_name(&crypto::server_name(code.secret())).map_err(|_| Dial::Refused)?;
+    let mut tls = tokio::time::timeout(PROOF_TIME, TlsConnector::from(cfg.clone()).connect(name, stream))
+        .await
+        .map_err(|_| Dial::Reach)?
+        .map_err(|_| Dial::Refused)?;
+    if !crypto::group_is_right(tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name())) {
+        return Err(Dial::Refused);
+    }
+    let exporter = crypto::exporter(tls.get_ref().1).map_err(|_| Dial::Refused)?;
+    let (kind, key_token) = match token {
+        None => (0u8, [0u8; 32]),
+        Some(t) => (1, t),
+    };
+    let proof = crypto::proof(Role::Receiver, code.secret(), &key_token, kind, &exporter, &key_token);
+    wire::write_frame(&mut tls, wire::HELLO, &[&proof, &[kind], &key_token])
+        .await
+        .map_err(|_| Dial::Reach)?;
+    let welcome = wire::read_frame(&mut tls, &[wire::WELCOME], 0, Some(64), Some(PROOF_TIME))
+        .await
+        .map_err(|_| Dial::Refused)?;
+    let carried: [u8; 32] = welcome.body[32..64].try_into().map_err(|_| Dial::Refused)?;
+    let got_token = if kind == 0 { carried } else { key_token };
+    let expected = crypto::proof(Role::Sender, code.secret(), &key_token, kind, &exporter, &got_token);
+    if !same_bytes(&expected, &welcome.body[..32]) || (kind == 0 && same_bytes(&carried, &[0u8; 32])) {
+        return Err(Dial::Refused);
+    }
+    Ok((tls, got_token))
+}
+
+/// Every pair of (this PC's network, address in the code) that can work, tried one after the other
+/// 250 ms apart until one connects, for at most [`REACH_TIME`].
+async fn first_connection(
+    pairs: &[Pair],
+    code: &Code,
+    cfg: &Arc<ClientConfig>,
+) -> Result<(usize, Client, [u8; 32])> {
+    let deadline = Instant::now() + REACH_TIME;
+    let mut refusals = 0u32;
+    let mut set = tokio::task::JoinSet::new();
+    let mut next = 0usize;
+    let mut round = 0usize;
+    loop {
+        if next < pairs.len() * 8 && set.len() < pairs.len() {
+            let i = next % pairs.len();
+            let (code, cfg) = (code.clone(), cfg.clone());
+            let pair = Pair { via: pairs[i].via.clone(), addr: pairs[i].addr };
+            set.spawn(async move { (i, dial(&pair, &code, &cfg, None).await) });
+            next += 1;
+            round += 1;
+        }
+        let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+        if wait.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(wait, set.join_next()).await {
+            Ok(Some(Ok((i, Ok((tls, token)))))) => return Ok((i, tls, token)),
+            Ok(Some(Ok((_, Err(Dial::Refused))))) => {
+                // A refusal does not change by asking again; a connection dropped to make room
+                // for another is told apart by trying a few times.
+                refusals += 1;
+                if refusals >= 3 {
+                    return Err(Error::Refused);
+                }
+            }
+            Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(150)).await,
+            Ok(None) | Err(_) => {}
+        }
+        let _ = round;
+    }
+    Err(Error::Unreachable)
+}
+
+/// The pieces still to ask for, the ones asked for, and the ones that have arrived.
+struct Pile {
+    todo: VecDeque<u32>,
+    flight: HashMap<u32, Vec<(usize, Instant)>>,
+    have: Vec<bool>,
+    hashes: Vec<[u8; 32]>,
+    left: u32,
+}
+
+impl Pile {
+    fn take(&mut self, lane: usize, patience: Duration) -> Option<u32> {
+        let now = Instant::now();
+        if let Some(i) = self.todo.pop_front() {
+            self.flight.entry(i).or_default().push((lane, now));
+            return Some(i);
+        }
+        // Nothing new left: ask again for the piece that has waited longest at another lane, if it
+        // has waited longer than this lane would need.
+        let pick = self
+            .flight
+            .iter()
+            .filter(|(_, v)| !v.iter().any(|(l, _)| *l == lane))
+            .filter_map(|(i, v)| v.iter().map(|(_, t)| now - *t).min().map(|age| (*i, age)))
+            .filter(|(_, age)| *age > patience)
+            .max_by_key(|(_, age)| *age)?;
+        self.flight.get_mut(&pick.0)?.push((lane, now));
+        Some(pick.0)
+    }
+
+    fn finish(&mut self, i: u32, hash: [u8; 32]) -> bool {
+        if self.have[i as usize] {
+            return false;
+        }
+        self.have[i as usize] = true;
+        self.hashes[i as usize] = hash;
+        self.left -= 1;
+        self.flight.remove(&i);
+        true
+    }
+
+    /// A lane is gone: what it had asked for and nobody else has goes back on the pile.
+    fn lost(&mut self, lane: usize) {
+        let mut back = Vec::new();
+        for (i, v) in &mut self.flight {
+            v.retain(|(l, _)| *l != lane);
+            if v.is_empty() {
+                back.push(*i);
+            }
+        }
+        for i in back {
+            self.flight.remove(&i);
+            if !self.have[i as usize] {
+                self.todo.push_front(i);
+            }
+        }
+    }
+}
+
+struct Run {
+    code: Code,
+    cfg: Arc<ClientConfig>,
+    offer: Offer,
+    token: [u8; 32],
+    pile: Mutex<Pile>,
+    changed: Notify,
+    writer: DiskWriter,
+    done: AtomicU64,
+    lane_bytes: Vec<AtomicU64>,
+    lane_alive: Vec<std::sync::atomic::AtomicBool>,
+    depth: usize,
+    corrupt: std::sync::atomic::AtomicBool,
+}
+
+impl Run {
+    fn all_done(&self) -> bool {
+        self.pile.lock().unwrap().left == 0
+    }
+}
+
+/// Dials the code, asks `decide` about the offer, and fetches the file into `opts.dir`.
+pub async fn receive<F, Fut>(code: &Code, opts: ReceiveOptions, decide: F) -> Result<Received>
+where
+    F: FnOnce(Asked) -> Fut,
+    Fut: Future<Output = Decision>,
+{
+    let mut cancel = opts.cancel.clone();
+    let work = run(code, opts, decide);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            r = &mut work => return r,
+            c = async {
+                match cancel.as_mut() {
+                    Some(c) => { let _ = c.changed().await; *c.borrow() }
+                    None => std::future::pending().await,
+                }
+            } => if c { return Err(Error::Stopped) },
+        }
+    }
+}
+
+async fn run<F, Fut>(code: &Code, opts: ReceiveOptions, decide: F) -> Result<Received>
+where
+    F: FnOnce(Asked) -> Fut,
+    Fut: Future<Output = Decision>,
+{
+    let cfg = match &opts.client {
+        Some(c) => c.clone(),
+        None => crypto::client_config()?,
+    };
+    let vias = if opts.via.is_empty() { vec![Via::Default] } else { opts.via.clone() };
+    let pairs: Vec<Pair> = vias
+        .iter()
+        .flat_map(|v| code.addrs().iter().map(move |a| Pair { via: v.clone(), addr: *a }))
+        .filter(|p| p.via.supports(&p.addr))
+        .collect();
+    if pairs.is_empty() {
+        return Err(Error::Unreachable);
+    }
+    let (first_pair, mut first, token) = first_connection(&pairs, code, &cfg).await?;
+    // The offer: limits first, then the person.
+    let frame = wire::read_frame(&mut first, &[wire::OFFER], 0, None, Some(PROOF_TIME))
+        .await
+        .map_err(|_| Error::Protocol)?;
+    let offer = Offer::parse(&frame.body)?;
+    let clean = clean_name(&offer.name);
+    let free = disk::free_space(&opts.dir);
+    let asked = Asked {
+        name: clean.clone(),
+        size: offer.size,
+        pieces: offer.count(),
+        free,
+        claims: crate::mismatch::claim_of(&clean).map(|c| c.words()),
+        check: CHECK_WORDS,
+    };
+    if free.is_some_and(|f| f < offer.size) && !resumable(&opts.dir, &clean, &offer) {
+        let _ = wire::write_frame(&mut first, wire::DECLINE, &[]).await;
+        return Err(Error::NoSpace);
+    }
+    if decide(asked).await == Decision::Decline {
+        let _ = wire::write_frame(&mut first, wire::DECLINE, &[]).await;
+        return Err(Error::Declined);
+    }
+    std::fs::create_dir_all(&opts.dir)?;
+    let part = Part::open(&opts.dir, &clean, &offer)?;
+    wire::write_frame(&mut first, wire::ACCEPT, &[]).await.map_err(|_| Error::Protocol)?;
+    let result = transfer(code, &cfg, &opts, &pairs, first_pair, first, token, offer.clone(), &part).await;
+    match result {
+        Ok(root_ok) => finish(code, &cfg, &pairs, first_pair, token, &offer, root_ok, part, &opts.dir).await,
+        Err(e) => {
+            if matches!(e, Error::Corrupt | Error::Stopped | Error::Declined) {
+                part.remove();
+            }
+            Err(e)
+        }
+    }
+}
+
+fn resumable(dir: &Path, clean: &str, offer: &Offer) -> bool {
+    read_list(&list_path(dir, clean), offer).is_some() && name::part_path(dir, clean).exists()
+}
+
+fn list_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.confluo-hand"))
+}
+
+/// The list of verified pieces beside a part file, for resuming. It says which pieces to check
+/// again, never which are good: each is hashed and compared with the sender's answer first.
+/// At most 21 + 36 * 2^20 bytes; anything else is ignored.
+fn read_list(path: &Path, offer: &Offer) -> Option<Vec<(u32, [u8; 32])>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 21 + 36 * (1 << 20) {
+        return None;
+    }
+    parse_list(&std::fs::read(path).ok()?, offer)
+}
+
+fn parse_list(b: &[u8], offer: &Offer) -> Option<Vec<(u32, [u8; 32])>> {
+    if b.len() < 21 || &b[..5] != LIST_MAGIC {
+        return None;
+    }
+    let piece = u32::from_be_bytes(b[5..9].try_into().ok()?);
+    let size = u64::from_be_bytes(b[9..17].try_into().ok()?);
+    let n = u32::from_be_bytes(b[17..21].try_into().ok()?) as usize;
+    if piece != offer.piece || size != offer.size || n > offer.count() as usize || b.len() != 21 + n * 36 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for e in b[21..].as_chunks::<36>().0 {
+        let i = u32::from_be_bytes(e[..4].try_into().ok()?);
+        if i >= offer.count() {
+            return None;
+        }
+        out.push((i, e[4..].try_into().ok()?));
+    }
+    Some(out)
+}
+
+fn write_list(path: &Path, offer: &Offer, have: &[(u32, [u8; 32])]) -> std::io::Result<()> {
+    let mut b = Vec::with_capacity(21 + have.len() * 36);
+    b.extend_from_slice(LIST_MAGIC);
+    b.extend_from_slice(&offer.piece.to_be_bytes());
+    b.extend_from_slice(&offer.size.to_be_bytes());
+    b.extend_from_slice(&(have.len() as u32).to_be_bytes());
+    for (i, h) in have {
+        b.extend_from_slice(&i.to_be_bytes());
+        b.extend_from_slice(h);
+    }
+    let tmp = path.with_extension("confluo-hand.tmp");
+    std::fs::write(&tmp, b)?;
+    disk::replace_file(&tmp, path)
+}
+
+/// The file being made: `<name>.confluo` and the list beside it.
+struct Part {
+    name: String,
+    dir: PathBuf,
+    file: std::fs::File,
+    listed: Vec<(u32, [u8; 32])>,
+}
+
+impl Part {
+    fn open(dir: &Path, clean: &str, offer: &Offer) -> Result<Self> {
+        let resumed =
+            resumable(dir, clean, offer).then(|| read_list(&list_path(dir, clean), offer)).flatten();
+        let (name, listed, fresh) = match resumed {
+            Some(l) => (clean.to_string(), l, false),
+            None => {
+                // The name is taken if the final file, the part or the list is there.
+                let taken = |p: &Path| {
+                    let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    p.exists() || name::part_path(dir, &n).exists() || list_path(dir, &n).exists()
+                };
+                (name::unique(dir, clean, taken), Vec::new(), true)
+            }
+        };
+        let file = disk::open_part(&name::part_path(dir, &name), Some(offer.size), fresh).map_err(|e| {
+            if disk::too_large_for_drive(&e, offer.size) { Error::NoSpace } else { Error::Disk(e) }
+        })?;
+        Ok(Self { name, dir: dir.to_path_buf(), file, listed })
+    }
+
+    fn part_path(&self) -> PathBuf {
+        name::part_path(&self.dir, &self.name)
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_file(self.part_path());
+        let _ = std::fs::remove_file(list_path(&self.dir, &self.name));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transfer(
+    code: &Code,
+    cfg: &Arc<ClientConfig>,
+    opts: &ReceiveOptions,
+    pairs: &[Pair],
+    first_pair: usize,
+    mut first: Client,
+    token: [u8; 32],
+    offer: Offer,
+    part: &Part,
+) -> Result<[u8; 32]> {
+    let count = offer.count();
+    let writer = DiskWriter::start(part.file.try_clone()?, RangeSet::new());
+    let mut pile = Pile {
+        todo: (0..count).collect(),
+        flight: HashMap::new(),
+        have: vec![false; count as usize],
+        hashes: vec![[0; 32]; count as usize],
+        left: count,
+    };
+    // Pieces on the disk are never trusted from the list: hashed again, and compared with what
+    // the sender says today.
+    let reader = Arc::new(part.file.try_clone()?);
+    let mut checked: Vec<(u32, [u8; 32])> = Vec::new();
+    for chunk in part.listed.chunks(MAX_DEPTH) {
+        let mut mine = Vec::new();
+        for (i, saved) in chunk {
+            let (r, o, i, saved) = (reader.clone(), offer.clone(), *i, *saved);
+            let disk_hash = tokio::task::spawn_blocking(move || -> std::io::Result<[u8; 32]> {
+                let mut buf = vec![0u8; o.piece_len(i)];
+                super::read_exact_at(&r, &mut buf, u64::from(i) * u64::from(o.piece))?;
+                Ok(*blake3::hash(&buf).as_bytes())
+            })
+            .await
+            .map_err(|_| Error::Protocol)?;
+            if disk_hash.is_ok_and(|h| same_bytes(&h, &saved)) {
+                mine.push((i, saved));
+            }
+        }
+        for (i, _) in &mine {
+            let mut req = [wire::WANT_HASH, 0, 0, 0, 0];
+            req[1..].copy_from_slice(&i.to_be_bytes());
+            wire::write_frame(&mut first, wire::WANT, &[&req]).await.map_err(|_| Error::Protocol)?;
+        }
+        for (i, saved) in mine {
+            let f = wire::read_frame(&mut first, &[wire::HASH], offer.piece, Some(36), Some(STALL))
+                .await
+                .map_err(|_| Error::Protocol)?;
+            if u32::from_be_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]) != i {
+                return Err(Error::Protocol);
+            }
+            if same_bytes(&f.body[4..], &saved) {
+                checked.push((i, saved));
+            }
+        }
+    }
+    let mut already = 0u64;
+    for (i, h) in &checked {
+        if pile.finish(*i, *h) {
+            already += offer.piece_len(*i) as u64;
+        }
+    }
+    pile.todo.retain(|i| !pile.have[*i as usize]);
+    let lanes_wanted = (pairs.len() * opts.lanes.max(1)).clamp(1, MAX_CONNECTIONS - 1);
+    let run = Arc::new(Run {
+        code: code.clone(),
+        cfg: cfg.clone(),
+        offer: offer.clone(),
+        token,
+        pile: Mutex::new(pile),
+        changed: Notify::new(),
+        writer,
+        done: AtomicU64::new(already),
+        lane_bytes: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
+        lane_alive: (0..lanes_wanted).map(|_| std::sync::atomic::AtomicBool::new(true)).collect(),
+        depth: 6,
+        corrupt: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut first_stream = Some(first);
+    let mut set = tokio::task::JoinSet::new();
+    let mut labels = Vec::new();
+    for lane in 0..lanes_wanted {
+        let pair_i = if lane == 0 { first_pair } else { lane % pairs.len() };
+        let pair = Pair { via: pairs[pair_i].via.clone(), addr: pairs[pair_i].addr };
+        labels.push((pair.via.label(), pair.addr.to_string()));
+        let (run, stream) = (run.clone(), if lane == 0 { first_stream.take() } else { None });
+        set.spawn(async move { lane_task(run, lane, pair, stream).await });
+    }
+    let started = Instant::now();
+    let mut last_list = Instant::now();
+    let mut last_snapshot = 0usize;
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let outcome = loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = run.changed.notified() => {}
+        }
+        if run.corrupt.load(Ordering::Relaxed) {
+            break Err(Error::Corrupt);
+        }
+        if run.all_done() {
+            break Ok(());
+        }
+        if let Some(p) = &opts.progress {
+            p.send_replace(Progress {
+                total: offer.size,
+                done: run.done.load(Ordering::Relaxed),
+                lanes: labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (n, a))| LaneInfo {
+                        network: n.clone(),
+                        address: a.clone(),
+                        bytes: run.lane_bytes[i].load(Ordering::Relaxed),
+                        alive: run.lane_alive[i].load(Ordering::Relaxed),
+                    })
+                    .collect(),
+            });
+        }
+        if run.lane_alive.iter().all(|a| !a.load(Ordering::Relaxed)) {
+            break Err(Error::LinksDown);
+        }
+        if last_list.elapsed() > Duration::from_secs(2) {
+            last_list = Instant::now();
+            let have = verified(&run);
+            if have.len() != last_snapshot {
+                last_snapshot = have.len();
+                let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
+            }
+        }
+        let _ = started;
+    };
+    set.abort_all();
+    while set.join_next().await.is_some() {}
+    // What arrived is on the disk before anything else happens to it.
+    let synced = run.writer.sync().await;
+    let have = verified(&run);
+    if let Err(e) = outcome {
+        let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
+        run.writer.close().await;
+        return Err(e);
+    }
+    synced?;
+    run.writer.close().await;
+    let mut h = blake3::Hasher::new();
+    for x in &run.pile.lock().unwrap().hashes {
+        h.update(x);
+    }
+    if let Some(p) = &opts.progress {
+        p.send_replace(Progress { total: offer.size, done: offer.size, lanes: Vec::new() });
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
+fn verified(run: &Run) -> Vec<(u32, [u8; 32])> {
+    let p = run.pile.lock().unwrap();
+    (0..p.have.len()).filter(|i| p.have[*i]).map(|i| (i as u32, p.hashes[i])).collect()
+}
+
+async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>) {
+    let mut stream = first;
+    let mut broke = Instant::now();
+    loop {
+        if run.all_done() {
+            break;
+        }
+        let tls = match stream.take() {
+            Some(s) => s,
+            None => match dial(&pair, &run.code, &run.cfg, Some(run.token)).await {
+                Ok((s, _)) => s,
+                Err(_) => {
+                    if broke.elapsed() > LANE_RETRY {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            },
+        };
+        let end = serve_lane(&run, lane, tls).await;
+        run.pile.lock().unwrap().lost(lane);
+        run.changed.notify_one();
+        match end {
+            Ok(()) => break,
+            Err(Error::Corrupt) => {
+                run.corrupt.store(true, Ordering::Relaxed);
+                break;
+            }
+            Err(_) => broke = Instant::now(),
+        }
+    }
+    run.lane_alive[lane].store(false, Ordering::Relaxed);
+    run.changed.notify_one();
+}
+
+async fn serve_lane(run: &Arc<Run>, lane: usize, mut s: Client) -> Result<()> {
+    let offer = &run.offer;
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut per_piece = Duration::from_millis(50);
+    let mut last = Instant::now();
+    let depth = run.depth.min(MAX_DEPTH);
+    loop {
+        while queue.len() < depth {
+            let patience = (per_piece * 3).max(Duration::from_millis(300));
+            let Some(i) = run.pile.lock().unwrap().take(lane, patience) else { break };
+            let mut req = [wire::WANT_PIECE, 0, 0, 0, 0];
+            req[1..].copy_from_slice(&i.to_be_bytes());
+            wire::write_frame(&mut s, wire::WANT, &[&req]).await.map_err(|_| Error::Stalled)?;
+            queue.push_back(i);
+        }
+        if run.all_done() {
+            return Ok(());
+        }
+        let Some(&want) = queue.front() else {
+            // Nothing to ask for now: wait for the others to finish or for a piece to be given back.
+            let _ = tokio::time::timeout(Duration::from_millis(200), run.changed.notified()).await;
+            continue;
+        };
+        let expect = 36 + offer.piece_len(want);
+        let f: Frame = match wire::read_frame(
+            &mut s,
+            &[wire::PIECE],
+            offer.piece,
+            Some(expect),
+            Some(LINK_IDLE),
+        )
+        .await
+        {
+            Ok(f) => f,
+            Err(WireError::Bad) => return Err(Error::Corrupt),
+            Err(_) => return Err(Error::Stalled),
+        };
+        queue.pop_front();
+        let index = u32::from_be_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]);
+        let hash: [u8; 32] = f.body[4..36].try_into().map_err(|_| Error::Corrupt)?;
+        let data = &f.body[36..];
+        // The piece must be the one asked for and match its own hash before it is written.
+        if index != want || !same_bytes(blake3::hash(data).as_bytes(), &hash) {
+            return Err(Error::Corrupt);
+        }
+        let first = run.pile.lock().unwrap().finish(index, hash);
+        if first {
+            let at = u64::from(index) * u64::from(offer.piece);
+            run.writer.write(at, Bytes::copy_from_slice(data)).await.map_err(Error::Disk)?;
+            run.done.fetch_add(data.len() as u64, Ordering::Relaxed);
+            run.lane_bytes[lane].fetch_add(data.len() as u64, Ordering::Relaxed);
+            run.changed.notify_one();
+        }
+        let now = Instant::now();
+        per_piece = (per_piece * 3 + (now - last)) / 4;
+        last = now;
+    }
+}
+
+/// The last step: the sender is told what the whole file hashes to, and says if it agrees.
+#[allow(clippy::too_many_arguments)]
+async fn finish(
+    code: &Code,
+    cfg: &Arc<ClientConfig>,
+    pairs: &[Pair],
+    first_pair: usize,
+    token: [u8; 32],
+    offer: &Offer,
+    root: [u8; 32],
+    part: Part,
+    dir: &Path,
+) -> Result<Received> {
+    let mut verdict = None;
+    let until = Instant::now() + Duration::from_secs(5);
+    'dial: while Instant::now() < until {
+        for k in 0..pairs.len() {
+            let p = &pairs[(first_pair + k) % pairs.len()];
+            let pair = Pair { via: p.via.clone(), addr: p.addr };
+            if let Ok((mut s, _)) = dial(&pair, code, cfg, Some(token)).await
+                && wire::write_frame(&mut s, wire::DONE, &[&root]).await.is_ok()
+                && let Ok(f) =
+                    wire::read_frame(&mut s, &[wire::VERDICT], offer.piece, Some(1), Some(STALL)).await
+            {
+                verdict = Some(f.body[0] == 1);
+                break 'dial;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    match verdict {
+        Some(true) => {}
+        Some(false) => {
+            part.remove();
+            return Err(Error::FileChanged);
+        }
+        None => return Err(Error::Stalled),
+    }
+    let part_path = part.part_path();
+    disk::mark_from_other_pc(&part_path);
+    let (from, to_dir, name) = (part_path, dir.to_path_buf(), part.name.clone());
+    let dest = tokio::task::spawn_blocking(move || disk::place_new(&from, &to_dir, &name))
+        .await
+        .map_err(|e| Error::Disk(std::io::Error::other(e)))??;
+    if !disk::has_mark(&dest) {
+        disk::mark_from_other_pc(&dest);
+    }
+    let _ = std::fs::remove_file(list_path(dir, &part.name));
+    let check = dest.clone();
+    let contradiction = tokio::task::spawn_blocking(move || {
+        let n = check.file_name()?.to_string_lossy().into_owned();
+        crate::mismatch::check(&check, &n).ok().flatten().map(|c| c.sentence(&n))
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(Received {
+        path: dest,
+        size: offer.size,
+        record: RECORD.into(),
+        contradiction,
+        group: "X25519MLKEM768".into(),
+    })
+}

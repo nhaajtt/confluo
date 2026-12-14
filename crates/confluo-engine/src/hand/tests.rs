@@ -1,0 +1,624 @@
+//! What the hand over promises, tried against hostile peers on 127.0.0.x only.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+use super::receive::{Pair, dial};
+use super::wire::{self, Offer};
+use super::*;
+
+fn content(size: usize) -> Vec<u8> {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    (0..size)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn file(dir: &Path, name: &str, size: usize) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, content(size)).unwrap();
+    p
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+async fn sender(path: &Path, ips: &[&str]) -> Offering {
+    offer(path, SendConfig::new(ips.iter().map(|s| ip(s)).collect())).await.unwrap()
+}
+
+async fn take(code: &Code, dir: &Path, vias: Vec<Via>) -> Result<Received> {
+    let mut o = ReceiveOptions::new(dir.to_path_buf());
+    o.via = vias;
+    receive(code, o, |_| async { Decision::Accept }).await
+}
+
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+async fn refused(addr: SocketAddr) -> bool {
+    for _ in 0..40 {
+        if TcpStream::connect(addr).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+fn pair(code: &Code) -> Pair {
+    Pair { via: Via::Default, addr: code.addrs()[0] }
+}
+
+#[tokio::test]
+async fn two_networks_end_to_end_byte_exact_and_marked() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = file(src.path(), "movie.bin", 5 * 1024 * 1024 + 123);
+    let mut o = sender(&path, &["127.0.0.1", "127.0.0.2"]).await;
+    let got = take(o.code(), dst.path(), vec![Via::Source(ip("127.0.0.1"))]).await.unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), content(5 * 1024 * 1024 + 123));
+    assert_eq!(got.path.file_name().unwrap(), "movie.bin");
+    assert!(crate::disk::has_mark(&got.path));
+    assert_eq!(got.group, "X25519MLKEM768");
+    assert!(got.record.contains("another PC"));
+    assert_eq!(o.finished().await, EndReason::Done);
+    for a in o.listening() {
+        assert!(refused(*a).await, "the port stays open after the end");
+    }
+    assert_eq!(entries(dst.path()), 1, "no part file or list is left");
+}
+
+#[tokio::test]
+async fn a_wrong_name_in_the_hello_gets_no_byte_back() {
+    let src = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 100), &["127.0.0.1"]).await;
+    let cfg = crypto::client_config().unwrap();
+    let name = crypto::dns_name("not-the-name.hand.invalid").unwrap();
+    let mut conn = tokio_rustls::rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut hello = Vec::new();
+    conn.write_tls(&mut hello).unwrap();
+    let mut s = TcpStream::connect(o.listening()[0]).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, &hello).await.unwrap();
+    let mut back = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut back)).await;
+    assert!(matches!(end, Ok(Ok(_))), "the connection is closed");
+    assert!(back.is_empty(), "{} bytes came back", back.len());
+    assert_eq!(o.state(), State::Waiting);
+}
+
+#[tokio::test]
+async fn a_wrong_secret_with_the_right_addresses_is_refused_and_costs_nothing() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 100), &["127.0.0.1"]).await;
+    let wrong = Code::new([9; 16], o.code().addrs().to_vec()).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(take(&wrong, dst.path(), vec![]).await, Err(Error::Refused)));
+    }
+    // No limit of wrong tries ends the offer: the real receiver still gets the file.
+    assert_eq!(o.state(), State::Waiting);
+    take(o.code(), dst.path(), vec![]).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proof_made_for_another_connection_is_refused() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 100), &["127.0.0.1"]).await;
+    let (cfg, name) = (
+        crypto::client_config().unwrap(),
+        crypto::dns_name(&crypto::server_name(o.code().secret())).unwrap(),
+    );
+    let connect = || async {
+        let tcp = TcpStream::connect(o.listening()[0]).await.unwrap();
+        tokio_rustls::TlsConnector::from(cfg.clone()).connect(name.clone(), tcp).await.unwrap()
+    };
+    let (a, mut b) = (connect().await, connect().await);
+    let zero = [0u8; 32];
+    let ex_a = crypto::exporter(a.get_ref().1).unwrap();
+    let proof_a = crypto::proof(crypto::Role::Receiver, o.code().secret(), &zero, 0, &ex_a, &zero);
+    // The proof of connection A, sent on connection B.
+    wire::write_frame(&mut b, wire::HELLO, &[&proof_a, &[0], &zero]).await.unwrap();
+    let r = wire::read_frame(&mut b, &[wire::WELCOME], 0, None, Some(Duration::from_secs(3))).await;
+    assert!(r.is_err(), "a replayed proof got an answer");
+    assert_eq!(o.state(), State::Waiting);
+    take(o.code(), dst.path(), vec![]).await.unwrap();
+}
+
+#[tokio::test]
+async fn after_the_first_receiver_the_secret_alone_opens_nothing() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 3 << 20), &["127.0.0.1"]).await;
+    let cfg = crypto::client_config().unwrap();
+    let (mut first, token) = dial(&pair(o.code()), o.code(), &cfg, None).await.ok().unwrap();
+    assert!(matches!(o.state(), State::Claimed { .. }));
+    // A second receiver with the right code, while the first holds the claim and also after it said yes.
+    assert!(matches!(take(o.code(), dst.path(), vec![]).await, Err(Error::Refused)));
+    wire::read_frame(&mut first, &[wire::OFFER], 0, None, None).await.unwrap();
+    wire::write_frame(&mut first, wire::ACCEPT, &[]).await.unwrap();
+    assert!(matches!(take(o.code(), dst.path(), vec![]).await, Err(Error::Refused)));
+    // A further connection without the token, or with a wrong one, is refused; with it, it is let in.
+    assert!(dial(&pair(o.code()), o.code(), &cfg, Some([0; 32])).await.is_err());
+    assert!(dial(&pair(o.code()), o.code(), &cfg, Some([7; 32])).await.is_err());
+    assert!(dial(&pair(o.code()), o.code(), &cfg, Some(token)).await.is_ok());
+    assert_eq!(entries(dst.path()), 0);
+}
+
+#[tokio::test]
+async fn a_thousand_connections_of_a_stranger_do_not_stop_the_real_receiver() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 2 << 20), &["127.0.0.1"]).await;
+    let target = o.listening()[0];
+    let flood = tokio::spawn(async move {
+        let mut held = Vec::new();
+        for i in 0..1000 {
+            if let Ok(s) = TcpStream::connect(target).await {
+                if i % 2 == 0 {
+                    let mut s = s;
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, b"\x16\x03\x01\x00\x05garbage").await;
+                    held.push(s);
+                } else {
+                    held.push(s);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        drop(held);
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let got = take(o.code(), dst.path(), vec![Via::Source(ip("127.0.0.5"))]).await.unwrap();
+    assert_eq!(std::fs::read(got.path).unwrap(), content(2 << 20));
+    flood.abort();
+}
+
+#[tokio::test]
+async fn a_peer_with_only_x25519_is_refused() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let o = sender(&file(src.path(), "a.bin", 100), &["127.0.0.1"]).await;
+    let mut weak = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    weak.kx_groups = vec![tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.client = Some(crypto::client_config_with(Arc::new(weak)).unwrap());
+    let r = receive(o.code(), opts, |_| async { Decision::Accept }).await;
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    assert_eq!(o.state(), State::Waiting);
+}
+
+#[tokio::test]
+async fn the_connection_settings_forbid_tickets_early_data_and_old_versions() {
+    let s = crypto::server_config().unwrap();
+    assert_eq!((s.send_tls13_tickets, s.max_early_data_size), (0, 0));
+    let c = crypto::client_config().unwrap();
+    assert!(!c.enable_early_data);
+    assert_eq!(crypto::provider().kx_groups.len(), 1);
+}
+
+#[tokio::test]
+async fn the_ports_close_when_the_code_runs_out_and_when_it_is_stopped() {
+    let src = tempfile::tempdir().unwrap();
+    let p = file(src.path(), "a.bin", 100);
+    let mut cfg = SendConfig::new(vec![ip("127.0.0.1")]);
+    cfg.life = Duration::from_millis(400);
+    let mut o = offer(&p, cfg).await.unwrap();
+    let a = o.listening()[0];
+    assert!(TcpStream::connect(a).await.is_ok());
+    assert_eq!(o.finished().await, EndReason::Expired);
+    assert!(refused(a).await);
+    let mut o = sender(&p, &["127.0.0.1"]).await;
+    let a = o.listening()[0];
+    o.stop();
+    assert_eq!(o.finished().await, EndReason::Stopped);
+    assert!(refused(a).await);
+    assert_eq!(CODE_LIFE.as_secs(), 15 * 60);
+}
+
+#[tokio::test]
+async fn an_offer_with_nothing_to_send_or_everything_open_is_not_started() {
+    let src = tempfile::tempdir().unwrap();
+    let empty = file(src.path(), "empty", 0);
+    assert!(offer(&empty, SendConfig::new(vec![ip("127.0.0.1")])).await.is_err());
+    let p = file(src.path(), "a.bin", 10);
+    assert!(offer(&p, SendConfig::new(vec![ip("0.0.0.0")])).await.is_err());
+    assert!(offer(&p, SendConfig::new(vec![])).await.is_err());
+    assert!(offer(src.path(), SendConfig::new(vec![ip("127.0.0.1")])).await.is_err());
+}
+
+// ---- a hostile sender ----------------------------------------------------------------------
+
+enum Behave {
+    BadHash,
+    WrongIndex,
+    Truncate,
+    HugeFrame,
+}
+
+/// A sender that does everything right up to the offer, then misbehaves as told.
+async fn fake_sender(
+    offer_bytes: Vec<u8>,
+    piece: u32,
+    behave: Option<Behave>,
+) -> (Code, tokio::task::JoinHandle<()>) {
+    let secret = [3u8; 16];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let code = Code::new(secret, vec![listener.local_addr().unwrap()]).unwrap();
+    let acceptor = TlsAcceptor::from(crypto::server_config().unwrap());
+    let task = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(s).await.unwrap();
+        let ex = crypto::exporter(tls.get_ref().1).unwrap();
+        let hello = wire::read_frame(&mut tls, &[wire::HELLO], 0, Some(65), None).await.unwrap();
+        assert!(same_bytes(
+            &hello.body[..32],
+            &crypto::proof(crypto::Role::Receiver, &secret, &[0; 32], 0, &ex, &[0; 32])
+        ));
+        let token = [5u8; 32];
+        let mine = crypto::proof(crypto::Role::Sender, &secret, &[0; 32], 0, &ex, &token);
+        wire::write_frame(&mut tls, wire::WELCOME, &[&mine, &token]).await.unwrap();
+        wire::write_frame(&mut tls, wire::OFFER, &[&offer_bytes]).await.unwrap();
+        let answer = wire::read_frame(
+            &mut tls,
+            &[wire::ACCEPT, wire::DECLINE],
+            piece,
+            None,
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        if !matches!(answer, Ok(f) if f.ty == wire::ACCEPT) {
+            return;
+        }
+        let Some(b) = behave else { return };
+        let Ok(want) =
+            wire::read_frame(&mut tls, &[wire::WANT], piece, Some(5), Some(Duration::from_secs(5))).await
+        else {
+            return;
+        };
+        let idx = u32::from_be_bytes([want.body[1], want.body[2], want.body[3], want.body[4]]);
+        let data = vec![7u8; piece as usize];
+        match b {
+            Behave::BadHash => {
+                let _ =
+                    wire::write_frame(&mut tls, wire::PIECE, &[&idx.to_be_bytes(), &[0u8; 32], &data]).await;
+            }
+            Behave::WrongIndex => {
+                let h = *blake3::hash(&data).as_bytes();
+                let _ =
+                    wire::write_frame(&mut tls, wire::PIECE, &[&(idx + 1).to_be_bytes(), &h, &data]).await;
+            }
+            Behave::Truncate => {
+                let h = *blake3::hash(&data).as_bytes();
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &[wire::PIECE, 0, 0x10, 0, 0x24]).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &idx.to_be_bytes()).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &h).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &data[..1000]).await;
+            }
+            Behave::HugeFrame => {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &[wire::PIECE, 0xff, 0xff, 0xff, 0xff])
+                    .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(7)).await;
+    });
+    (code, task)
+}
+
+fn good_offer(name: &str, size: u64) -> Vec<u8> {
+    Offer::new(name.into(), size).unwrap().encode()
+}
+
+#[tokio::test]
+async fn a_hostile_offer_is_refused_and_leaves_nothing_behind() {
+    let ok = good_offer("a.bin", 5 << 20);
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    let mut c = ok.clone();
+    c[4..12].copy_from_slice(&(MAX_SIZE + 1).to_be_bytes());
+    cases.push(c); // too large
+    let mut c = ok.clone();
+    c[4..12].copy_from_slice(&0u64.to_be_bytes());
+    cases.push(c); // nothing
+    let mut c = ok.clone();
+    c[..4].copy_from_slice(&1024u32.to_be_bytes());
+    cases.push(c); // a piece size that makes a billion pieces
+    let mut c = ok.clone();
+    c.truncate(12);
+    cases.push(c); // no name
+    let mut c = ok.clone();
+    c.extend_from_slice(&[b'x'; 300]);
+    cases.push(c); // a name over the limit
+    cases.push(vec![0xff; 40]); // not a name at all
+    cases.push(vec![1, 2, 3]);
+    for case in cases {
+        let dst = tempfile::tempdir().unwrap();
+        let (code, task) = fake_sender(case, MIN_PIECE, None).await;
+        let r = take(&code, dst.path(), vec![]).await;
+        assert!(matches!(r, Err(Error::Offer(_)) | Err(Error::Protocol)), "{r:?}");
+        assert_eq!(entries(dst.path()), 0);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_sender_that_sends_wrong_pieces_ends_the_transfer_and_no_file_is_left() {
+    for b in [Behave::BadHash, Behave::WrongIndex, Behave::HugeFrame] {
+        let dst = tempfile::tempdir().unwrap();
+        let (code, task) = fake_sender(good_offer("a.bin", 3 << 20), MIN_PIECE, Some(b)).await;
+        let started = Instant::now();
+        let r = take(&code, dst.path(), vec![]).await;
+        assert!(matches!(r, Err(Error::Corrupt)), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(entries(dst.path()), 0, "a corrupt transfer leaves nothing");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_stream_cut_in_the_middle_keeps_the_part_and_never_makes_the_file() {
+    let dst = tempfile::tempdir().unwrap();
+    let (code, task) = fake_sender(good_offer("a.bin", 3 << 20), MIN_PIECE, Some(Behave::Truncate)).await;
+    let r = take(&code, dst.path(), vec![]).await;
+    assert!(matches!(r, Err(Error::LinksDown)), "{r:?}");
+    assert!(!dst.path().join("a.bin").exists());
+    task.abort();
+}
+
+#[test]
+fn names_a_stranger_may_send_become_safe_ones() {
+    let bad = [
+        "../../evil.exe",
+        "..\\..\\evil.exe",
+        "/etc/passwd",
+        "C:\\Windows\\x.exe",
+        "CON",
+        "con.txt",
+        "NUL.tar.gz",
+        "COM1",
+        "lpt9.log",
+        "aux.",
+        "name.",
+        "name ",
+        "...",
+        "..",
+        ".",
+        "a\u{202e}fdp.exe",
+        "a\u{200b}b",
+        "x:y",
+        "x:stream:$DATA",
+        "file.txt:Zone.Identifier",
+        "a|b*c?d<e>f\"g",
+        "tab\tname",
+        "nul\0byte",
+        "\u{feff}hidden",
+        "CONIN$",
+        "COM\u{b9}",
+        "~$temp",
+        "-rf",
+        " lead",
+        "ünïcödé.txt",
+    ];
+    assert!(bad.len() >= 30 - 1);
+    for raw in bad.iter().copied().chain([&*"a".repeat(400)]) {
+        let n = receive::clean_name(raw);
+        assert!(!n.is_empty() && n.len() <= 255, "{raw:?}");
+        assert!(!n.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0']), "{n:?}");
+        assert!(!n.chars().any(char::is_control), "{n:?}");
+        assert!(!n.ends_with(['.', ' ']) && !n.starts_with('.'), "{n:?}");
+        let stem = n.split('.').next().unwrap().to_ascii_uppercase();
+        assert!(!["CON", "PRN", "AUX", "NUL", "COM1", "LPT9"].contains(&stem.as_str()), "{n:?}");
+        // Whatever it is, it stays inside a folder.
+        let dir = Path::new("dest");
+        assert_eq!(dir.join(&n).parent(), Some(dir), "{n:?}");
+    }
+}
+
+// ---- a hostile receiver ----------------------------------------------------------------------
+
+async fn claimed(o: &Offering) -> (super::receive::Client, [u8; 32]) {
+    let cfg = crypto::client_config().unwrap();
+    let (mut first, token) = dial(&pair(o.code()), o.code(), &cfg, None).await.ok().unwrap();
+    wire::read_frame(&mut first, &[wire::OFFER], 0, None, None).await.unwrap();
+    wire::write_frame(&mut first, wire::ACCEPT, &[]).await.unwrap();
+    (first, token)
+}
+
+fn want(what: u8, index: u32) -> [u8; 5] {
+    let mut w = [what, 0, 0, 0, 0];
+    w[1..].copy_from_slice(&index.to_be_bytes());
+    w
+}
+
+#[tokio::test]
+async fn a_hostile_receiver_gets_the_one_file_and_cannot_hurt_the_sender() {
+    let src = tempfile::tempdir().unwrap();
+    let size = 3 << 20;
+    let o = sender(&file(src.path(), "a.bin", size), &["127.0.0.1"]).await;
+    let cfg = crypto::client_config().unwrap();
+    let (_first, token) = claimed(&o).await;
+    let p = pair(o.code());
+    // An index out of range ends that connection, nothing else.
+    let (mut c, _) = dial(&p, o.code(), &cfg, Some(token)).await.ok().unwrap();
+    wire::write_frame(&mut c, wire::WANT, &[&want(0, 3)]).await.unwrap();
+    assert!(
+        wire::read_frame(&mut c, &[wire::PIECE], MIN_PIECE, None, Some(Duration::from_secs(3)))
+            .await
+            .is_err()
+    );
+    // A request that says it is longer than a request, a type nobody may send, and a frame that never completes.
+    let (mut c, _) = dial(&p, o.code(), &cfg, Some(token)).await.ok().unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut c, &[wire::WANT, 0x7f, 0xff, 0xff, 0xff]).await.unwrap();
+    assert!(
+        wire::read_frame(&mut c, &[wire::PIECE], MIN_PIECE, None, Some(Duration::from_secs(3)))
+            .await
+            .is_err()
+    );
+    let (mut c, _) = dial(&p, o.code(), &cfg, Some(token)).await.ok().unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut c, &[wire::WANT, 0, 0]).await.unwrap();
+    let started = Instant::now();
+    assert!(
+        wire::read_frame(&mut c, &[wire::PIECE], MIN_PIECE, None, Some(Duration::from_secs(9)))
+            .await
+            .is_err()
+    );
+    assert!(started.elapsed() < FRAME_TIME + Duration::from_secs(2), "{:?}", started.elapsed());
+    // A thousand requests that are never read.
+    let (mut flood, _) = dial(&p, o.code(), &cfg, Some(token)).await.ok().unwrap();
+    for _ in 0..1000 {
+        if wire::write_frame(&mut flood, wire::WANT, &[&want(0, 0)]).await.is_err() {
+            break;
+        }
+    }
+    // The sender is still serving a proper request, and every byte it sends is the file's.
+    let (mut good, _) = dial(&p, o.code(), &cfg, Some(token)).await.ok().unwrap();
+    let mut got = Vec::new();
+    for i in 0..3u32 {
+        wire::write_frame(&mut good, wire::WANT, &[&want(0, i)]).await.unwrap();
+        let f = wire::read_frame(&mut good, &[wire::PIECE], MIN_PIECE, None, Some(Duration::from_secs(20)))
+            .await
+            .unwrap();
+        got.extend_from_slice(&f.body[36..]);
+    }
+    assert_eq!(got, content(size));
+    assert!(matches!(o.state(), State::Sending { .. }));
+}
+
+// ---- cuts and resume (links of 2 and 1 MiB/s, 10 ms each way) -----------------------------------
+
+use confluo_testsrv::link::Link;
+
+async fn two_links(o: &Offering) -> (Link, Link, Code) {
+    let d = Duration::from_millis(10);
+    let a = Link::start(ip("127.0.0.11"), o.listening()[0], Some(2 << 20), d).await;
+    let b = Link::start(ip("127.0.0.12"), o.listening()[1], Some(1 << 20), d).await;
+    let code = o.code().with_addrs(vec![a.addr, b.addr]).unwrap();
+    (a, b, code)
+}
+
+#[tokio::test]
+async fn the_fast_link_cut_in_the_middle_still_ends_byte_exact() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let size = 12 << 20;
+    let o = sender(&file(src.path(), "a.bin", size), &["127.0.0.1", "127.0.0.2"]).await;
+    let (a, _b, code) = two_links(&o).await;
+    let started = Instant::now();
+    let (ptx, prx) = tokio::sync::watch::channel(Progress::default());
+    let cut = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        eprintln!("done at the cut: {} lanes {:?}", prx.borrow().done, prx.borrow().lanes);
+        a.cut();
+        a
+    });
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.via = vec![Via::Source(ip("127.0.0.21"))];
+    opts.lanes = 1;
+    opts.progress = Some(ptx);
+    let got = receive(&code, opts, |_| async { Decision::Accept }).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(std::fs::read(got.path).unwrap(), content(size));
+    // 2 s at 3 MiB/s is 6 MiB; the 6 MiB left cannot go faster than 1 MiB/s: at most 1.3 times that, plus the start.
+    eprintln!("cut run: {took:?}");
+    assert!(took < Duration::from_secs(2 + 8 + 2), "{took:?}");
+    drop(cut);
+}
+
+#[tokio::test]
+async fn both_links_cut_ends_with_an_error_in_ten_seconds_and_resumes() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let size = 12 << 20;
+    let p = file(src.path(), "a.bin", size);
+    let o = sender(&p, &["127.0.0.1", "127.0.0.2"]).await;
+    let (a, b, code) = two_links(&o).await;
+    let cut = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        a.cut();
+        b.cut();
+        Instant::now()
+    });
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.via = vec![Via::Source(ip("127.0.0.21"))];
+    opts.lanes = 1;
+    let r = receive(&code, opts, |_| async { Decision::Accept }).await;
+    let cut_at = cut.await.unwrap();
+    assert!(matches!(r, Err(Error::LinksDown)), "{r:?}");
+    assert!(cut_at.elapsed() < Duration::from_secs(10), "{:?}", cut_at.elapsed());
+    assert!(dst.path().join("a.bin.confluo").exists() && dst.path().join("a.bin.confluo-hand").exists());
+    assert!(!dst.path().join("a.bin").exists());
+    drop(o);
+    // A new code, straight to the sender: the pieces already there are checked again and kept.
+    let o2 = sender(&p, &["127.0.0.1"]).await;
+    let (tx, rx) = tokio::sync::watch::channel(Progress::default());
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.progress = Some(tx);
+    let got = receive(o2.code(), opts, |_| async { Decision::Accept }).await.unwrap();
+    assert_eq!(std::fs::read(&got.path).unwrap(), content(size));
+    assert_eq!(got.path.file_name().unwrap(), "a.bin");
+    assert_eq!(rx.borrow().done, size as u64);
+    assert_eq!(entries(dst.path()), 1);
+}
+
+#[tokio::test]
+async fn a_damaged_piece_on_the_disk_is_not_trusted_on_resume() {
+    let src = tempfile::tempdir().unwrap();
+    let dst = tempfile::tempdir().unwrap();
+    let size = 6 << 20;
+    let p = file(src.path(), "a.bin", size);
+    let o = sender(&p, &["127.0.0.1", "127.0.0.2"]).await;
+    let (a, b, code) = two_links(&o).await;
+    let cut = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        a.cut();
+        b.cut();
+    });
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.via = vec![Via::Source(ip("127.0.0.21"))];
+    opts.lanes = 1;
+    assert!(receive(&code, opts, |_| async { Decision::Accept }).await.is_err());
+    cut.await.unwrap();
+    // Somebody (or a bad disk) changes the part file; the list still says every piece is fine.
+    let part = dst.path().join("a.bin.confluo");
+    let mut bytes = std::fs::read(&part).unwrap();
+    for b in bytes.iter_mut().take(1 << 20) {
+        *b ^= 0xff;
+    }
+    std::fs::write(&part, bytes).unwrap();
+    let o2 = sender(&p, &["127.0.0.1"]).await;
+    let got = take(o2.code(), dst.path(), vec![]).await.unwrap();
+    assert_eq!(std::fs::read(got.path).unwrap(), content(size));
+}
+
+#[tokio::test]
+async fn a_middleman_who_does_not_know_the_secret_cannot_play_the_sender() {
+    let dst = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let code = Code::new([8; 16], vec![listener.local_addr().unwrap()]).unwrap();
+    let acceptor = TlsAcceptor::from(crypto::server_config().unwrap());
+    let task = tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let Ok(mut tls) = acceptor.accept(s).await else { continue };
+            let _ = wire::read_frame(&mut tls, &[wire::HELLO], 0, Some(65), None).await;
+            // Whatever the receiver sent, the answer carries a proof made without the secret.
+            let _ = wire::write_frame(&mut tls, wire::WELCOME, &[&[1u8; 32], &[2u8; 32]]).await;
+            let _ = wire::write_frame(&mut tls, wire::OFFER, &[&good_offer("a.bin", 100)]).await;
+        }
+    });
+    let r = take(&code, dst.path(), vec![]).await;
+    assert!(matches!(r, Err(Error::Refused)), "{r:?}");
+    assert_eq!(entries(dst.path()), 0);
+    task.abort();
+}

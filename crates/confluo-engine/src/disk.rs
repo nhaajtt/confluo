@@ -300,6 +300,18 @@ pub fn mark_from_internet(path: &Path, from: &url::Url) {
     let _ = (path, from);
 }
 
+/// The same mark for a file that came from another PC, whose address is not written down.
+pub fn mark_from_other_pc(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 /// Whether the file carries the mark "from the Internet". Where there is no such mark, always true.
 pub fn has_mark(path: &Path) -> bool {
     #[cfg(windows)]

@@ -126,3 +126,24 @@ path = "fuzz_targets/https_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hand_code"
+path = "fuzz_targets/hand_code.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hand_offer"
+path = "fuzz_targets/hand_offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hand_frames"
+path = "fuzz_targets/hand_frames.rs"
+test = false
+doc = false
+bench = false

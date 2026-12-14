@@ -5,6 +5,8 @@
 //! drop or stall responses, corrupt a byte, change the file mid-download
 //! and expire signed links.
 
+pub mod link;
+
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
