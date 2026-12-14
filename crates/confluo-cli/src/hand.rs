@@ -75,7 +75,7 @@ pub fn send(args: Vec<String>) -> ExitCode {
                         match &s {
                             State::Claimed { from } => println!("Taken by {from}"),
                             State::Ended(r) => {
-                                println!("Ended: {r:?}");
+                                println!("{}", ended_words(*r));
                                 return if *r == EndReason::Done { ExitCode::SUCCESS } else { ExitCode::FAILURE };
                             }
                             _ => {}
@@ -117,6 +117,17 @@ pub fn receive(args: Vec<String>) -> ExitCode {
             s if s.starts_with('-') && s.len() > 1 => return fail("unknown option"),
             _ => words.push(a),
         }
+    }
+    if words.is_empty() {
+        // Without a code on the command line it is asked for, so that it does not stay in the
+        // history of the terminal or the list of processes. Scripts give it as an argument.
+        eprint!("Code: ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line).is_err() {
+            return fail("no code given");
+        }
+        words.push(line);
     }
     let code = match Code::parse(&words.join(" ")) {
         Ok(c) => c,
@@ -178,6 +189,18 @@ pub fn receive(args: Vec<String>) -> ExitCode {
             Err(e) => fail(&e.to_string()),
         }
     })
+}
+
+fn ended_words(r: EndReason) -> &'static str {
+    match r {
+        EndReason::Done => "Done: the other PC has the whole file.",
+        EndReason::Declined => "The other PC declined the file.",
+        EndReason::Stopped => "Stopped.",
+        EndReason::Expired => "The code ran out of time before anyone took the file.",
+        EndReason::Stalled => "The other PC stopped answering, so the offer ended.",
+        EndReason::FileChanged => "The file changed on this PC while it was sent, so the offer ended.",
+        EndReason::NotWhole => "The other PC says what it got is not the whole file, so the offer ended.",
+    }
 }
 
 fn fail(msg: &str) -> ExitCode {

@@ -64,6 +64,14 @@ fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes every write of the writers started on this thread take this much longer (a slow stick).
+    pub static SLOW_WRITE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The writers started on this thread fail every write after this many ("disk full").
+    pub static FAIL_AFTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 impl DiskWriter {
     /// Starts the writer thread. `done` is the set of bytes already on disk (from a journal).
     pub fn start(file: File, done: RangeSet) -> Self {
@@ -72,6 +80,10 @@ impl DiskWriter {
         let done = Arc::new(Mutex::new(done));
         let error = Arc::new(Mutex::new(None));
         let (t_stats, t_done, t_error) = (stats.clone(), done.clone(), error.clone());
+        #[cfg(test)]
+        let slow = SLOW_WRITE.with(std::cell::Cell::get);
+        #[cfg(test)]
+        let mut fail_after = FAIL_AFTER.with(std::cell::Cell::get);
         std::thread::Builder::new()
             .name("confluo-disk".into())
             .spawn(move || {
@@ -80,6 +92,18 @@ impl DiskWriter {
                         Cmd::Write { offset, data } => {
                             let len = data.len() as u64;
                             let t = std::time::Instant::now();
+                            #[cfg(test)]
+                            std::thread::sleep(slow);
+                            #[cfg(test)]
+                            let res = match &mut fail_after {
+                                Some(0) => Err(io::Error::from(io::ErrorKind::StorageFull)),
+                                Some(n) => {
+                                    *n -= 1;
+                                    write_at(&file, &data, offset)
+                                }
+                                None => write_at(&file, &data, offset),
+                            };
+                            #[cfg(not(test))]
                             let res = write_at(&file, &data, offset);
                             t_stats.write_nanos.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             t_stats.queued.fetch_sub(len, Ordering::Relaxed);

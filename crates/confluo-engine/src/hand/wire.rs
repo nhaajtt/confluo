@@ -37,20 +37,27 @@ pub enum WireError {
     Bad,
 }
 
-/// The most bytes a body of this type may have (`piece` is the piece size of the offer).
-pub fn max_len(ty: u8, piece: u32) -> Option<usize> {
+/// The shortest and longest body a frame of this type may have (`piece` is the piece size of the
+/// offer). A type with one length has the same number twice, so that no caller can forget to
+/// check it and then index into a body that is shorter than it expected.
+pub fn len_range(ty: u8, piece: u32) -> Option<(usize, usize)> {
     Some(match ty {
-        HELLO => 65,
-        WELCOME => 64,
-        OFFER => 12 + MAX_NAME,
-        ACCEPT | DECLINE => 0,
-        WANT => 5,
-        PIECE => 36 + piece as usize,
-        HASH => 36,
-        DONE => 32,
-        VERDICT => 1,
+        HELLO => (65, 65),
+        WELCOME => (64, 64),
+        OFFER => (13, 12 + MAX_NAME),
+        ACCEPT | DECLINE => (0, 0),
+        WANT => (5, 5),
+        PIECE => (37, 36 + piece as usize),
+        HASH => (36, 36),
+        DONE => (32, 32),
+        VERDICT => (1, 1),
         _ => return None,
     })
+}
+
+/// The most bytes a body of this type may have.
+pub fn max_len(ty: u8, piece: u32) -> Option<usize> {
+    len_range(ty, piece).map(|(_, max)| max)
 }
 
 #[derive(Debug)]
@@ -60,7 +67,7 @@ pub struct Frame {
 }
 
 /// Reads one frame. `allowed` lists the types that may come now, `exact` the one length a body
-/// must have if the caller knows it, `first_wait` how long to wait for its first byte.
+/// must have if the caller knows it (on top of the range its type has), `first_wait` how long to wait for its first byte.
 pub async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     allowed: &[u8],
@@ -81,8 +88,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         .map_err(|_| WireError::Closed)?;
     let ty = head[0];
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    let limit = max_len(ty, piece).filter(|_| allowed.contains(&ty)).ok_or(WireError::Bad)?;
-    if len > limit || exact.is_some_and(|e| e != len) {
+    let (least, limit) = len_range(ty, piece).filter(|_| allowed.contains(&ty)).ok_or(WireError::Bad)?;
+    if len < least || len > limit || exact.is_some_and(|e| e != len) {
         return Err(WireError::Bad);
     }
     let budget = FRAME_TIME + Duration::from_secs((len as u64).div_ceil(MIN_RATE));
@@ -101,6 +108,22 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, ty: u8, parts: &[&[u8]]) -> Result<(), WireError> {
+    write_frame_within(w, ty, parts, super::STALL).await
+}
+
+/// How long a frame of `len` body bytes may take to leave: [`FRAME_TIME`] plus its length at
+/// [`MIN_RATE`], the same rule the reader of a frame follows.
+pub fn frame_budget(len: usize) -> Duration {
+    FRAME_TIME + Duration::from_secs((len as u64).div_ceil(MIN_RATE))
+}
+
+/// Writes a frame; a reader that takes it slower than `limit` is gone as far as this transfer goes.
+pub async fn write_frame_within<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    ty: u8,
+    parts: &[&[u8]],
+    limit: Duration,
+) -> Result<(), WireError> {
     let len: usize = parts.iter().map(|p| p.len()).sum();
     let mut head = [ty, 0, 0, 0, 0];
     head[1..].copy_from_slice(&(len as u32).to_be_bytes());
@@ -111,8 +134,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, ty: u8, parts: &[&[u8
         }
         w.flush().await
     };
-    // A reader that takes nothing for this long is gone as far as this transfer is concerned.
-    tokio::time::timeout(super::STALL, io).await.map_err(|_| WireError::Slow)?.map_err(|_| WireError::Closed)
+    tokio::time::timeout(limit, io).await.map_err(|_| WireError::Slow)?.map_err(|_| WireError::Closed)
 }
 
 /// What the sender says about the file; nothing more.

@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
@@ -279,6 +280,26 @@ impl Pile {
         Some(pick.0)
     }
 
+    fn has(&self, i: u32) -> bool {
+        self.have[i as usize]
+    }
+
+    /// Pieces the disk does not hold whole (after a sync) are wanted again; returns the bytes taken back.
+    fn requeue(&mut self, offer: &Offer, durable: &RangeSet) -> u64 {
+        let mut lost = 0;
+        for i in 0..offer.count() {
+            let at = u64::from(i) * u64::from(offer.piece);
+            let len = offer.piece_len(i) as u64;
+            if self.have[i as usize] && !durable.contains(at, at + len) {
+                self.have[i as usize] = false;
+                self.left += 1;
+                self.todo.push_back(i);
+                lost += len;
+            }
+        }
+        lost
+    }
+
     fn finish(&mut self, i: u32, hash: [u8; 32]) -> bool {
         if self.have[i as usize] {
             return false;
@@ -321,6 +342,8 @@ struct Run {
     lane_alive: Vec<std::sync::atomic::AtomicBool>,
     depth: usize,
     corrupt: std::sync::atomic::AtomicBool,
+    /// The first error the disk gave: it ends the transfer at once.
+    fatal: Mutex<Option<(std::io::ErrorKind, String)>>,
 }
 
 impl Run {
@@ -329,25 +352,52 @@ impl Run {
     }
 }
 
-/// Dials the code, asks `decide` about the offer, and fetches the file into `opts.dir`.
+/// Dials the code, asks `decide` about the offer, and fetches the file into `opts.dir`. When the
+/// person stops it (`opts.cancel`), the part and its list are removed, as a stopped download's are.
 pub async fn receive<F, Fut>(code: &Code, opts: ReceiveOptions, decide: F) -> Result<Received>
 where
     F: FnOnce(Asked) -> Fut,
     Fut: Future<Output = Decision>,
 {
-    let mut cancel = opts.cancel.clone();
-    let work = run(code, opts, decide);
-    tokio::pin!(work);
-    loop {
-        tokio::select! {
-            r = &mut work => return r,
-            c = async {
-                match cancel.as_mut() {
-                    Some(c) => { let _ = c.changed().await; *c.borrow() }
-                    None => std::future::pending().await,
-                }
-            } => if c { return Err(Error::Stopped) },
-        }
+    run(code, opts, decide).await
+}
+
+type Cancel = Option<watch::Receiver<bool>>;
+
+/// Resolves when the person has stopped the transfer; never when there is nobody to stop it.
+async fn stopped(c: &mut Cancel) {
+    match c {
+        Some(c) => loop {
+            if *c.borrow_and_update() {
+                return;
+            }
+            if c.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+/// Runs `f` unless the person stops first.
+async fn unless_stopped<T>(c: &mut Cancel, f: impl Future<Output = T>) -> Result<T> {
+    tokio::select! {
+        v = f => Ok(v),
+        () = stopped(c) => Err(Error::Stopped),
+    }
+}
+
+/// A connection that breaks is "gone"; a frame that is not allowed is a breach of the protocol.
+fn wire_error(e: WireError) -> Error {
+    if e == WireError::Bad { Error::Protocol } else { Error::Gone }
+}
+
+/// A disk that stops is said as it is: a full one has its own words, and nothing dials again.
+fn disk_failure(kind: std::io::ErrorKind, message: String) -> Error {
+    if kind == std::io::ErrorKind::StorageFull {
+        Error::NoSpace
+    } else {
+        Error::Disk(std::io::Error::new(kind, message))
     }
 }
 
@@ -356,6 +406,7 @@ where
     F: FnOnce(Asked) -> Fut,
     Fut: Future<Output = Decision>,
 {
+    let mut cancel = opts.cancel.clone();
     let cfg = match &opts.client {
         Some(c) => c.clone(),
         None => crypto::client_config()?,
@@ -369,11 +420,13 @@ where
     if pairs.is_empty() {
         return Err(Error::Unreachable);
     }
-    let (first_pair, mut first, token) = first_connection(&pairs, code, &cfg).await?;
+    let (first_pair, mut first, token) =
+        unless_stopped(&mut cancel, first_connection(&pairs, code, &cfg)).await??;
     // The offer: limits first, then the person.
-    let frame = wire::read_frame(&mut first, &[wire::OFFER], 0, None, Some(PROOF_TIME))
-        .await
-        .map_err(|_| Error::Protocol)?;
+    let frame =
+        unless_stopped(&mut cancel, wire::read_frame(&mut first, &[wire::OFFER], 0, None, Some(PROOF_TIME)))
+            .await?
+            .map_err(wire_error)?;
     let offer = Offer::parse(&frame.body)?;
     let clean = clean_name(&offer.name);
     let free = disk::free_space(&opts.dir);
@@ -389,16 +442,25 @@ where
         let _ = wire::write_frame(&mut first, wire::DECLINE, &[]).await;
         return Err(Error::NoSpace);
     }
-    if decide(asked).await == Decision::Decline {
+    // While the person reads the offer, the connection may break: that is "gone", not a breach.
+    let answer = unless_stopped(&mut cancel, decide(asked)).await?;
+    if answer == Decision::Decline {
         let _ = wire::write_frame(&mut first, wire::DECLINE, &[]).await;
         return Err(Error::Declined);
     }
     std::fs::create_dir_all(&opts.dir)?;
     let part = Part::open(&opts.dir, &clean, &offer)?;
-    wire::write_frame(&mut first, wire::ACCEPT, &[]).await.map_err(|_| Error::Protocol)?;
-    let result = transfer(code, &cfg, &opts, &pairs, first_pair, first, token, offer.clone(), &part).await;
+    if wire::write_frame(&mut first, wire::ACCEPT, &[]).await.is_err() {
+        part.remove_if_empty();
+        return Err(Error::Gone);
+    }
+    let result =
+        transfer(code, &cfg, &opts, &pairs, first_pair, first, token, offer.clone(), &part, &mut cancel)
+            .await;
     match result {
-        Ok(root_ok) => finish(code, &cfg, &pairs, first_pair, token, &offer, root_ok, part, &opts.dir).await,
+        Ok(done) => {
+            finish(code, &cfg, &pairs, first_pair, token, &offer, done, part, &opts.dir, &mut cancel).await
+        }
         Err(e) => {
             if matches!(e, Error::Corrupt | Error::Stopped | Error::Declined) {
                 part.remove();
@@ -496,10 +558,24 @@ impl Part {
         name::part_path(&self.dir, &self.name)
     }
 
+    /// A part this run made and has put nothing in yet.
+    fn remove_if_empty(&self) {
+        if self.listed.is_empty() {
+            self.remove();
+        }
+    }
+
     fn remove(&self) {
         let _ = std::fs::remove_file(self.part_path());
         let _ = std::fs::remove_file(list_path(&self.dir, &self.name));
     }
+}
+
+/// What a finished transfer hands on: the hash over all piece hashes, and the pieces that are on
+/// the disk with their hashes.
+struct Done {
+    root: [u8; 32],
+    list: Vec<(u32, [u8; 32])>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,9 +589,9 @@ async fn transfer(
     token: [u8; 32],
     offer: Offer,
     part: &Part,
-) -> Result<[u8; 32]> {
+    cancel: &mut Cancel,
+) -> Result<Done> {
     let count = offer.count();
-    let writer = DiskWriter::start(part.file.try_clone()?, RangeSet::new());
     let mut pile = Pile {
         todo: (0..count).collect(),
         flight: HashMap::new(),
@@ -528,6 +604,9 @@ async fn transfer(
     let reader = Arc::new(part.file.try_clone()?);
     let mut checked: Vec<(u32, [u8; 32])> = Vec::new();
     for chunk in part.listed.chunks(MAX_DEPTH) {
+        if is_stopped(cancel) {
+            return Err(Error::Stopped);
+        }
         let mut mine = Vec::new();
         for (i, saved) in chunk {
             let (r, o, i, saved) = (reader.clone(), offer.clone(), *i, *saved);
@@ -545,12 +624,12 @@ async fn transfer(
         for (i, _) in &mine {
             let mut req = [wire::WANT_HASH, 0, 0, 0, 0];
             req[1..].copy_from_slice(&i.to_be_bytes());
-            wire::write_frame(&mut first, wire::WANT, &[&req]).await.map_err(|_| Error::Protocol)?;
+            wire::write_frame(&mut first, wire::WANT, &[&req]).await.map_err(wire_error)?;
         }
         for (i, saved) in mine {
             let f = wire::read_frame(&mut first, &[wire::HASH], offer.piece, Some(36), Some(STALL))
                 .await
-                .map_err(|_| Error::Protocol)?;
+                .map_err(wire_error)?;
             if u32::from_be_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]) != i {
                 return Err(Error::Protocol);
             }
@@ -559,13 +638,18 @@ async fn transfer(
             }
         }
     }
-    let mut already = 0u64;
+    // What was checked is on the disk, and the writer knows it: it counts bytes only that it has written.
+    let (mut already, mut on_disk) = (0u64, RangeSet::new());
     for (i, h) in &checked {
         if pile.finish(*i, *h) {
-            already += offer.piece_len(*i) as u64;
+            let at = u64::from(*i) * u64::from(offer.piece);
+            let len = offer.piece_len(*i) as u64;
+            on_disk.insert(at, at + len);
+            already += len;
         }
     }
     pile.todo.retain(|i| !pile.have[*i as usize]);
+    let writer = DiskWriter::start(part.file.try_clone()?, on_disk);
     let lanes_wanted = (pairs.len() * opts.lanes.max(1)).clamp(1, MAX_CONNECTIONS - 1);
     let run = Arc::new(Run {
         code: code.clone(),
@@ -580,86 +664,148 @@ async fn transfer(
         lane_alive: (0..lanes_wanted).map(|_| std::sync::atomic::AtomicBool::new(true)).collect(),
         depth: 6,
         corrupt: std::sync::atomic::AtomicBool::new(false),
+        fatal: Mutex::new(None),
     });
+    let labels: Vec<(String, String)> = (0..lanes_wanted)
+        .map(|lane| {
+            let p = &pairs[if lane == 0 { first_pair } else { lane % pairs.len() }];
+            (p.via.label(), p.addr.to_string())
+        })
+        .collect();
     let mut first_stream = Some(first);
-    let mut set = tokio::task::JoinSet::new();
-    let mut labels = Vec::new();
-    for lane in 0..lanes_wanted {
-        let pair_i = if lane == 0 { first_pair } else { lane % pairs.len() };
-        let pair = Pair { via: pairs[pair_i].via.clone(), addr: pairs[pair_i].addr };
-        labels.push((pair.via.label(), pair.addr.to_string()));
-        let (run, stream) = (run.clone(), if lane == 0 { first_stream.take() } else { None });
-        set.spawn(async move { lane_task(run, lane, pair, stream).await });
-    }
-    let started = Instant::now();
     let mut last_list = Instant::now();
     let mut last_snapshot = 0usize;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
-    let outcome = loop {
-        tokio::select! {
-            _ = tick.tick() => {}
-            _ = run.changed.notified() => {}
+    let mut rounds = 0u32;
+    // A round ends when every piece is marked. A piece is marked only after the writer has taken
+    // it, and the proof is what the disk says (`sync`): if bytes are missing there, those pieces
+    // are asked for again, as the downloads do, and nothing is called whole before the disk agrees.
+    let outcome: Result<RangeSet> = loop {
+        for a in &run.lane_alive {
+            a.store(true, Ordering::Relaxed);
         }
-        if run.corrupt.load(Ordering::Relaxed) {
-            break Err(Error::Corrupt);
+        let mut set = tokio::task::JoinSet::new();
+        for lane in 0..lanes_wanted {
+            let pair_i = if lane == 0 { first_pair } else { lane % pairs.len() };
+            let pair = Pair { via: pairs[pair_i].via.clone(), addr: pairs[pair_i].addr };
+            let (run, stream) = (run.clone(), if lane == 0 { first_stream.take() } else { None });
+            set.spawn(async move { lane_task(run, lane, pair, stream).await });
         }
-        if run.all_done() {
-            break Ok(());
+        let inner: Result<()> = loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = run.changed.notified() => {}
+                () = stopped(cancel) => break Err(Error::Stopped),
+            }
+            let failed = run.fatal.lock().unwrap().take();
+            if let Some((kind, message)) = failed {
+                break Err(disk_failure(kind, message));
+            }
+            if run.corrupt.load(Ordering::Relaxed) {
+                break Err(Error::Corrupt);
+            }
+            if run.all_done() {
+                break Ok(());
+            }
+            if let Some(p) = &opts.progress {
+                p.send_replace(Progress {
+                    total: offer.size,
+                    done: run.done.load(Ordering::Relaxed),
+                    lanes: labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (n, a))| LaneInfo {
+                            network: n.clone(),
+                            address: a.clone(),
+                            bytes: run.lane_bytes[i].load(Ordering::Relaxed),
+                            alive: run.lane_alive[i].load(Ordering::Relaxed),
+                        })
+                        .collect(),
+                });
+            }
+            if run.lane_alive.iter().all(|a| !a.load(Ordering::Relaxed)) {
+                break Err(Error::LinksDown);
+            }
+            if last_list.elapsed() > Duration::from_secs(2) {
+                last_list = Instant::now();
+                let have = verified(&run, Some(&run.writer.done()));
+                if have.len() != last_snapshot {
+                    last_snapshot = have.len();
+                    let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
+                }
+            }
+        };
+        // Safe: a piece is marked only after the writer has it queued, in order before the sync below.
+        set.abort_all();
+        while set.join_next().await.is_some() {}
+        if let Err(e) = inner {
+            break Err(e);
         }
-        if let Some(p) = &opts.progress {
-            p.send_replace(Progress {
-                total: offer.size,
-                done: run.done.load(Ordering::Relaxed),
-                lanes: labels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (n, a))| LaneInfo {
-                        network: n.clone(),
-                        address: a.clone(),
-                        bytes: run.lane_bytes[i].load(Ordering::Relaxed),
-                        alive: run.lane_alive[i].load(Ordering::Relaxed),
-                    })
-                    .collect(),
-            });
-        }
-        if run.lane_alive.iter().all(|a| !a.load(Ordering::Relaxed)) {
-            break Err(Error::LinksDown);
-        }
-        if last_list.elapsed() > Duration::from_secs(2) {
-            last_list = Instant::now();
-            let have = verified(&run);
-            if have.len() != last_snapshot {
-                last_snapshot = have.len();
-                let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
+        match run.writer.sync().await {
+            Err(e) => break Err(disk_failure(e.kind(), e.to_string())),
+            Ok(durable) => {
+                if durable.complement(offer.size).is_empty() {
+                    break Ok(durable);
+                }
+                rounds += 1;
+                if rounds > 3 {
+                    break Err(Error::Disk(std::io::Error::other(
+                        "pieces that were queued for the disk are not on it",
+                    )));
+                }
+                let lost = run.pile.lock().unwrap().requeue(&offer, &durable);
+                run.done.fetch_sub(lost, Ordering::Relaxed);
             }
         }
-        let _ = started;
     };
-    set.abort_all();
-    while set.join_next().await.is_some() {}
-    // What arrived is on the disk before anything else happens to it.
-    let synced = run.writer.sync().await;
-    let have = verified(&run);
-    if let Err(e) = outcome {
-        let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
-        run.writer.close().await;
-        return Err(e);
+    match outcome {
+        Err(e) => {
+            // What is on the disk is listed for the next code; a stop by the person removes it anyway.
+            let durable = if matches!(e, Error::Stopped) {
+                None
+            } else {
+                tokio::time::timeout(Duration::from_secs(10), run.writer.sync())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            };
+            let have = verified(&run, durable.as_ref());
+            let _ = write_list(&list_path(&part.dir, &part.name), &offer, &have);
+            let _ = tokio::time::timeout(Duration::from_secs(3), run.writer.close()).await;
+            Err(e)
+        }
+        Ok(durable) => {
+            let list = verified(&run, Some(&durable));
+            run.writer.close().await;
+            let mut h = blake3::Hasher::new();
+            for x in &run.pile.lock().unwrap().hashes {
+                h.update(x);
+            }
+            if let Some(p) = &opts.progress {
+                p.send_replace(Progress { total: offer.size, done: offer.size, lanes: Vec::new() });
+            }
+            Ok(Done { root: *h.finalize().as_bytes(), list })
+        }
     }
-    synced?;
-    run.writer.close().await;
-    let mut h = blake3::Hasher::new();
-    for x in &run.pile.lock().unwrap().hashes {
-        h.update(x);
-    }
-    if let Some(p) = &opts.progress {
-        p.send_replace(Progress { total: offer.size, done: offer.size, lanes: Vec::new() });
-    }
-    Ok(*h.finalize().as_bytes())
 }
 
-fn verified(run: &Run) -> Vec<(u32, [u8; 32])> {
+fn is_stopped(c: &Cancel) -> bool {
+    c.as_ref().is_some_and(|c| *c.borrow())
+}
+
+/// The pieces that are marked, and, when `durable` is known, only those the disk holds whole.
+fn verified(run: &Run, durable: Option<&RangeSet>) -> Vec<(u32, [u8; 32])> {
     let p = run.pile.lock().unwrap();
-    (0..p.have.len()).filter(|i| p.have[*i]).map(|i| (i as u32, p.hashes[i])).collect()
+    (0..p.have.len())
+        .filter(|i| p.have[*i])
+        .filter(|i| {
+            durable.is_none_or(|d| {
+                let at = *i as u64 * u64::from(run.offer.piece);
+                d.contains(at, at + run.offer.piece_len(*i as u32) as u64)
+            })
+        })
+        .map(|i| (i as u32, p.hashes[i]))
+        .collect()
 }
 
 async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>) {
@@ -691,6 +837,11 @@ async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>
                 run.corrupt.store(true, Ordering::Relaxed);
                 break;
             }
+            // A disk that fails is not a broken line: dialling again would fetch everything for nothing.
+            Err(Error::Disk(e)) => {
+                run.fatal.lock().unwrap().get_or_insert((e.kind(), e.to_string()));
+                break;
+            }
             Err(_) => broke = Instant::now(),
         }
     }
@@ -698,7 +849,7 @@ async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>
     run.changed.notify_one();
 }
 
-async fn serve_lane(run: &Arc<Run>, lane: usize, mut s: Client) -> Result<()> {
+async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usize, mut s: S) -> Result<()> {
     let offer = &run.offer;
     let mut queue: VecDeque<u32> = VecDeque::new();
     let mut per_piece = Duration::from_millis(50);
@@ -736,20 +887,25 @@ async fn serve_lane(run: &Arc<Run>, lane: usize, mut s: Client) -> Result<()> {
             Err(_) => return Err(Error::Stalled),
         };
         queue.pop_front();
-        let index = u32::from_be_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]);
-        let hash: [u8; 32] = f.body[4..36].try_into().map_err(|_| Error::Corrupt)?;
-        let data = &f.body[36..];
+        let body = Bytes::from(f.body);
+        let index = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let hash: [u8; 32] = body[4..36].try_into().map_err(|_| Error::Corrupt)?;
+        let data = body.slice(36..);
         // The piece must be the one asked for and match its own hash before it is written.
-        if index != want || !same_bytes(blake3::hash(data).as_bytes(), &hash) {
+        if index != want || !same_bytes(blake3::hash(&data).as_bytes(), &hash) {
             return Err(Error::Corrupt);
         }
-        let first = run.pile.lock().unwrap().finish(index, hash);
-        if first {
+        if !run.pile.lock().unwrap().has(index) {
             let at = u64::from(index) * u64::from(offer.piece);
-            run.writer.write(at, Bytes::copy_from_slice(data)).await.map_err(Error::Disk)?;
-            run.done.fetch_add(data.len() as u64, Ordering::Relaxed);
-            run.lane_bytes[lane].fetch_add(data.len() as u64, Ordering::Relaxed);
-            run.changed.notify_one();
+            let len = data.len() as u64;
+            // The writer first, the mark after: a piece that counts as there has been handed to
+            // the one thread that writes, ahead of the sync that proves it (`transfer`).
+            run.writer.write(at, data).await.map_err(Error::Disk)?;
+            if run.pile.lock().unwrap().finish(index, hash) {
+                run.done.fetch_add(len, Ordering::Relaxed);
+                run.lane_bytes[lane].fetch_add(len, Ordering::Relaxed);
+                run.changed.notify_one();
+            }
         }
         let now = Instant::now();
         per_piece = (per_piece * 3 + (now - last)) / 4;
@@ -766,34 +922,48 @@ async fn finish(
     first_pair: usize,
     token: [u8; 32],
     offer: &Offer,
-    root: [u8; 32],
+    done: Done,
     part: Part,
     dir: &Path,
+    cancel: &mut Cancel,
 ) -> Result<Received> {
-    let mut verdict = None;
-    let until = Instant::now() + Duration::from_secs(5);
-    'dial: while Instant::now() < until {
-        for k in 0..pairs.len() {
-            let p = &pairs[(first_pair + k) % pairs.len()];
-            let pair = Pair { via: p.via.clone(), addr: p.addr };
-            if let Ok((mut s, _)) = dial(&pair, code, cfg, Some(token)).await
-                && wire::write_frame(&mut s, wire::DONE, &[&root]).await.is_ok()
-                && let Ok(f) =
-                    wire::read_frame(&mut s, &[wire::VERDICT], offer.piece, Some(1), Some(STALL)).await
-            {
-                verdict = Some(f.body[0] == 1);
-                break 'dial;
+    let root = done.root;
+    let ask = async {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            for k in 0..pairs.len() {
+                let p = &pairs[(first_pair + k) % pairs.len()];
+                let pair = Pair { via: p.via.clone(), addr: p.addr };
+                if let Ok((mut s, _)) = dial(&pair, code, cfg, Some(token)).await
+                    && wire::write_frame(&mut s, wire::DONE, &[&root]).await.is_ok()
+                    && let Ok(f) =
+                        wire::read_frame(&mut s, &[wire::VERDICT], offer.piece, Some(1), Some(STALL)).await
+                {
+                    return Some(f.body[0] == 1);
+                }
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+        None
+    };
+    let verdict = match unless_stopped(cancel, ask).await {
+        Ok(v) => v,
+        Err(e) => {
+            part.remove();
+            return Err(e);
+        }
+    };
     match verdict {
         Some(true) => {}
         Some(false) => {
             part.remove();
-            return Err(Error::FileChanged);
+            return Err(Error::NotWhole);
         }
-        None => return Err(Error::Stalled),
+        None => {
+            // Everything is on the disk and listed: the next code fetches nothing again.
+            let _ = write_list(&list_path(dir, &part.name), offer, &done.list);
+            return Err(Error::Stalled);
+        }
     }
     let part_path = part.part_path();
     disk::mark_from_other_pc(&part_path);

@@ -50,7 +50,8 @@ pub fn fuzz_code(data: &[u8]) {
 
 /// How long a code works.
 pub const CODE_LIFE: Duration = Duration::from_secs(15 * 60);
-/// A transfer that makes no progress for this long ends.
+/// A transfer that makes no progress for this long ends. The life of a code does not count once
+/// the receiver has said yes.
 pub const STALL: Duration = Duration::from_secs(120);
 /// From the first byte of a connection to a proven secret.
 pub const PROOF_TIME: Duration = Duration::from_secs(5);
@@ -97,6 +98,10 @@ pub enum Error {
     Refused,
     #[error("The sender sent something that is not part of a hand over, so it was stopped.")]
     Protocol,
+    #[error(
+        "The other PC is gone: the connection broke. What arrived is kept; ask for a new code to continue."
+    )]
+    Gone,
     #[error("The sender's offer is not acceptable: {0}")]
     Offer(#[from] OfferError),
     #[error("You declined the file.")]
@@ -107,8 +112,8 @@ pub enum Error {
     NoSpace,
     #[error("A piece arrived wrong and was not used; the sender may have a damaged file.")]
     Corrupt,
-    #[error("The file changed on the other PC while it was sent.")]
-    FileChanged,
+    #[error("The file did not arrive whole, so it was not kept. Ask for a new code and try again.")]
+    NotWhole,
     #[error(
         "Every connection to the other PC is gone. What arrived is kept; ask for a new code to continue."
     )]
@@ -142,7 +147,8 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], mut offset: u64) -> io:
     Ok(())
 }
 
-/// Compares two byte strings without stopping at the first difference.
+/// Compares two byte strings in a time that does not depend on where they differ (the comparison
+/// of `blake3::Hash` is constant-time, so both sides are hashed first; lengths may differ).
 pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    blake3::hash(a) == blake3::hash(b)
 }
