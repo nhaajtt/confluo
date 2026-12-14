@@ -520,6 +520,25 @@ impl Manager {
                 if rec.status == Status::Running {
                     rec.status = Status::Queued;
                 }
+                // A file that was already in its place when the program stopped is finished: only
+                // the lines about who made it were still on their way. It is never downloaded again.
+                if matches!(rec.status, Status::Queued | Status::Paused)
+                    && let Some(path) = rec.path.clone()
+                {
+                    if path.is_file() {
+                        rec.status = Status::Completed;
+                        rec.error = None;
+                        rec.done = rec.size.unwrap_or(rec.done);
+                        rec.finished_at.get_or_insert_with(now);
+                        rec.sealed_urls = None;
+                        rec.proof.findings.push(crate::proof::Finding::new(
+                            crate::proof::Kind::NotChecked,
+                            "Not checked: Confluo closed before it had finished looking into who made this file.",
+                        ));
+                    } else {
+                        rec.path = None;
+                    }
+                }
                 let secret_headers = rec
                     .sealed_headers
                     .as_deref()
@@ -974,9 +993,14 @@ impl Inner {
             tokio::spawn(async move {
                 let progress = me.clone();
                 let mut on_snapshot = move |snap: Snapshot| {
+                    let mut placed_now = false;
                     let view = {
                         let mut st = progress.state.lock().unwrap();
                         let Some(item) = st.items.iter_mut().find(|i| i.rec.id == id) else { return };
+                        if let Some(placed) = &snap.placed {
+                            item.rec.path = Some(placed.clone());
+                            placed_now = true;
+                        }
                         item.rec.done = snap.done;
                         item.rec.size = snap.size.or(item.rec.size);
                         if !snap.file_name.is_empty() {
@@ -985,6 +1009,10 @@ impl Inner {
                         item.snapshot = Some(snap);
                         item.view()
                     };
+                    if placed_now {
+                        // Written at once: from here on a restart finds a finished file.
+                        progress.save();
+                    }
                     let _ = progress.events.send(Event::Item(Box::new(view)));
                 };
                 let result = download(spec, cfg, routes, control_rx, &mut on_snapshot).await;
@@ -1016,7 +1044,8 @@ impl Inner {
                         Err(e) => {
                             item.rec.status = Status::Failed;
                             item.rec.error = Some(e.to_string());
-                            if let Error::Integrity { kept, .. } = &e {
+                            if let Error::Integrity { kept, .. } | Error::SignatureMismatch { kept, .. } = &e
+                            {
                                 item.rec.kept.clone_from(kept);
                             }
                         }

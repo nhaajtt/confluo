@@ -246,29 +246,48 @@ what was shown and by whom. A file without a signature is normal and gets no war
   that Windows' own check (`WinVerifyTrust`, the PC's trust store) accepts, revocation included. The
   name is the one the certificate states (its organisation, else its common name), with control and
   direction characters removed. Windows runs with no window, on its own thread, for at most 25
-  seconds, on the finished file only; the file is never run. With "Look for published hashes and
+  seconds plus one second for every 50 MiB of the file (it reads the whole file), on the finished
+  file only; the file is never run. The file is marked "from the Internet" before it gets its final
+  name, counts as finished as soon as it is in place (the row says "Checking who made the file"
+  until the lines below are known; a stop in that time never starts a second download), and stays
+  free to be moved, renamed or opened meanwhile. With "Look for published hashes and
   signatures" on, Windows may ask the certificate authority whether the certificate was revoked
   (through its own network settings, which are not Confluo's proxy); with it off, Windows may use
   only what its own cache already holds.
-- "It carries a signature ..., but its signature does not match the file: the bytes were changed
-  after it was signed, or the file is damaged." - a plain warning. So is a certificate that was
-  revoked.
+- "It carries a signature by <name>, but the file does not match it: the bytes were changed after
+  it was signed, or the file is damaged." - a plain warning. So is a certificate that was revoked,
+  and Windows saying it does not trust the publisher of the signature (that is an answer, not a gap).
+- "It carries a signature that names itself <name>, but no authority Windows trusts stands behind
+  it." - anyone can write any name into a certificate; without an authority Windows trusts (or with
+  an expired certificate nothing time-stamps) the name is never worded as "signed by".
 - "Not checked: it carries a signature ..., but <reason>" - the signer cannot be checked now: the
-  revocation server cannot be reached, the certificate has expired and nothing time-stamps the
-  signature, the certificate does not lead to a publisher Windows trusts. Never shown as passed.
+  revocation server cannot be reached, the certificate gives no way to check revocation. Never
+  shown as passed.
 - "Built by the repository <owner/name> on GitHub, as its Sigstore attestation shows." - for a link
-  to a GitHub release of `owner/name`, GitHub lists a build attestation for the file's SHA-256, or a
-  `<file>.sigstore.json` lies beside it, and it checks out.
-- "Published as a release of the repository <owner/name> on GitHub, as GitHub's own signed release
-  record shows." - the same, when the record is GitHub's own release attestation (signed by
-  `dotcom.releases.github.com`, naming `pkg:github/<owner>/<name>@<tag>`). It says where the file
-  was published, not how it was built.
+  to a GitHub release of `owner/name`, GitHub lists an attestation for the file's SHA-256, or a
+  `<file>.sigstore.json` lies beside it, it checks out, and its statement is a build provenance
+  (SLSA, predicate type `https://slsa.dev/provenance/v1` or `v0.2`). A workflow can attest anything
+  about a file (tested, scanned, listed), so any other statement is worded "Attested by a workflow of
+  the repository <owner/name> on GitHub (statement type <type>) ... the statement does not say the
+  workflow built this file", and a signature over the bare file, with no statement, "Signed by a
+  workflow of the repository ...". Up to eight attestations are looked at; "Built by" wins.
+- "Published in release <tag> of the repository <owner/name> on GitHub, as GitHub's own signed
+  release record shows." - the same, when the record is GitHub's own release attestation (signed by
+  `dotcom.releases.github.com`, naming `pkg:github/<owner>/<name>@<tag>`); said as well as "Built
+  by" when both are there. It says where the file was published, not how it was built. When the
+  link names another tag than the record (an old file under a new name), it is "Not checked: ... not a
+  proof for this link".
 - "Signed with the key you entered." (or "... the key you pinned for <site>") - a `<file>.minisig`
   beside the file, checked with a minisign public key you gave for this download
   (`--minisign-key`, or the key field of the download) or pinned for that site in Setup. No key, no
   check: a signature that a stranger put next to a file says nothing about who should have made it.
+  With a key the signature file is always asked for (in every file of a folder, however many had
+  none); if the signature does not hold, the file is kept as `<name>.does-not-match` like with a
+  wrong checksum, checked before it gets its name. With lookups switched off and a key given, the row
+  says it was not checked and why.
   Signatures over the BLAKE2b hash of the file and the post-quantum SLH-DSA ones of minisign 2 are
-  read; the old format that signs the whole file in memory is "not checked". The trusted comment in a
+  read; the old format that signs the whole file in memory is "not checked: made in minisign's old format,
+  which Confluo does not read". The trusted comment in a
   signature is never shown.
 
 What is accepted as an identity for Sigstore, and nothing else: the bundle's signing certificate was

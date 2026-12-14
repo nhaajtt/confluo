@@ -85,11 +85,13 @@ pub fn repo_of(link: &Url) -> Option<Repo> {
 /// What a bundle came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// Built by this repository on GitHub, for exactly this file.
-    Built { repo: String },
+    /// Signed by a workflow of this repository on GitHub, for exactly this file. What the
+    /// workflow said about the file is in `made`: only a build provenance says it built it.
+    Built { repo: String, made: Made },
     /// GitHub's own signed release record: this file is an asset of a release of this
-    /// repository. Says where it was published, not how it was built.
-    Published { repo: String },
+    /// repository, under this tag when the record names one. Says where it was published,
+    /// not how it was built.
+    Published { repo: String, tag: Option<String> },
     /// A valid bundle for this file, but its signer is not the one the link names (or the
     /// link names none): never a proof for this file.
     OtherSigner { who: String },
@@ -99,6 +101,34 @@ pub enum Outcome {
     BadSignature,
     /// It could not be checked, for this reason.
     NotChecked(String),
+}
+
+/// What a workflow's signed statement says about the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Made {
+    /// A build provenance (SLSA, version 1 or 0.2): the workflow says it built the file.
+    Provenance,
+    /// Some other statement about the file (tested, scanned, listed ...), of this predicate type.
+    Statement(String),
+    /// A signature over the bare file, with no statement.
+    Bare,
+}
+
+/// Reads what kind of statement a bundle that has already been verified carries.
+pub fn made_by(bundle: &[u8]) -> Made {
+    use base64::Engine as _;
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bundle) else { return Made::Bare };
+    let Some(payload) = v["dsseEnvelope"]["payload"].as_str() else { return Made::Bare };
+    let kind = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|st| st["predicateType"].as_str().map(str::to_owned));
+    match kind.as_deref() {
+        Some("https://slsa.dev/provenance/v1" | "https://slsa.dev/provenance/v0.2") => Made::Provenance,
+        Some(other) => Made::Statement(tidy(other).chars().take(120).collect()),
+        None => Made::Statement("no type given".into()),
+    }
 }
 
 fn roots() -> &'static [Result<TrustedRoot, String>] {
@@ -214,12 +244,12 @@ pub fn verify(bundle: &[u8], sha256_hex: &str, expect: Option<&Repo>) -> Outcome
     let issuer = result.issuer().unwrap_or_default().to_string();
     // GitHub's release record: signed by GitHub itself, naming the release by its package url.
     if github && san == RELEASES_IDENTITY {
-        let named = release_repo_in(bundle_bytes);
+        let named = release_in(bundle_bytes);
         return match (expect, named) {
-            (Some(want), Some(got)) if got.eq_ignore_ascii_case(&want.slug()) => {
-                Outcome::Published { repo: want.slug() }
+            (Some(want), Some((got, tag))) if got.eq_ignore_ascii_case(&want.slug()) => {
+                Outcome::Published { repo: want.slug(), tag: tag.map(|t| tidy(&t)) }
             }
-            (_, Some(got)) => Outcome::OtherSigner { who: tidy(&got) },
+            (_, Some((got, _))) => Outcome::OtherSigner { who: tidy(&got) },
             (_, None) => Outcome::NotChecked("the release record does not name a repository".into()),
         };
     }
@@ -229,7 +259,7 @@ pub fn verify(bundle: &[u8], sha256_hex: &str, expect: Option<&Repo>) -> Outcome
             let by_repo = claimed.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&want));
             let by_workflow = san.starts_with("https://github.com/") && san.contains("/.github/workflows/");
             if (issuer == GITHUB_ISSUER || github) && by_repo && by_workflow {
-                Outcome::Built { repo: repo.slug() }
+                Outcome::Built { repo: repo.slug(), made: made_by(bundle_bytes) }
             } else {
                 let who = claimed
                     .map(|c| c.trim_start_matches("https://github.com/").to_string())
@@ -245,18 +275,29 @@ pub fn verify(bundle: &[u8], sha256_hex: &str, expect: Option<&Repo>) -> Outcome
 /// The identity GitHub's release service signs with.
 const RELEASES_IDENTITY: &str = "https://dotcom.releases.github.com";
 
-/// The repository (`owner/name`) a release record names: the `pkg:github/owner/name@tag`
+/// The repository (`owner/name`) and tag a release record names: the `pkg:github/owner/name@tag`
 /// subject of the signed statement. Called only for a bundle whose signature has held.
-fn release_repo_in(bundle: &[u8]) -> Option<String> {
+fn release_in(bundle: &[u8]) -> Option<(String, Option<String>)> {
     use base64::Engine as _;
     let v: serde_json::Value = serde_json::from_slice(bundle).ok()?;
     let payload = v["dsseEnvelope"]["payload"].as_str()?;
     let raw = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
     let st: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let mut found: Option<String> = None;
+    let mut tag: Option<Option<String>> = None;
     for sub in st["subject"].as_array()?.iter().take(4096) {
         if let Some(rest) = sub["uri"].as_str().and_then(|u| u.strip_prefix("pkg:github/")) {
-            let slug = rest.split('@').next()?;
+            let (slug, at) = match rest.split_once('@') {
+                Some((slug, at)) => (slug, Some(at)),
+                None => (rest, None),
+            };
+            let at =
+                at.map(|t| percent_decode(t.split(['?', '#']).next().unwrap_or(t))).filter(|t| !t.is_empty());
+            // Two subjects that name different tags: the record does not say which one.
+            tag = Some(match tag {
+                Some(before) if before != at => None,
+                _ => at,
+            });
             let mut parts = slug.split('/');
             let (o, n) = (parts.next()?, parts.next()?);
             if parts.next().is_some() || o.is_empty() || n.is_empty() {
@@ -270,7 +311,21 @@ fn release_repo_in(bundle: &[u8]) -> Option<String> {
             found = Some(slug);
         }
     }
-    found
+    found.map(|f| (f, tag.flatten()))
+}
+
+fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+/// The tag a GitHub release link names (`.../releases/download/<tag>/<file>`); none for
+/// `latest`, which names no tag.
+pub fn tag_of(link: &Url) -> Option<String> {
+    let segs: Vec<&str> = link.path_segments()?.collect();
+    match segs.as_slice() {
+        [_, _, "releases", "download", tag, _, ..] => Some(tidy(&percent_decode(tag))),
+        _ => None,
+    }
 }
 
 /// Where an attestation's bundle is, in a GitHub answer.

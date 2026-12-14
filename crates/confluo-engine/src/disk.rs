@@ -300,6 +300,21 @@ pub fn mark_from_internet(path: &Path, from: &url::Url) {
     let _ = (path, from);
 }
 
+/// Whether the file carries the mark "from the Internet". Where there is no such mark, always true.
+pub fn has_mark(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        std::fs::metadata(stream).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// Opens (or creates) the partial file and reserves space for it without zero-filling.
 /// A `fresh` file must not exist yet: one that does belongs to another download.
 pub fn open_part(path: &Path, size: Option<u64>, fresh: bool) -> io::Result<File> {

@@ -32,10 +32,19 @@ pub enum Error {
         "this drive cannot hold one file of {size} bytes (FAT32 stops below 4 GiB); choose a folder on another drive"
     )]
     TooBigForDrive { size: u64 },
-    #[error("the file does not match its checksum: expected {expected}, got {actual}")]
+    #[error("{}", integrity_words(expected, actual, whose.as_deref()))]
     Integrity {
         expected: String,
         actual: String,
+        /// The store that lists the hash, when it is not a hash the user typed or the server sent.
+        whose: Option<String>,
+        /// Where the file that did not match was kept, under a name that says so.
+        kept: Option<std::path::PathBuf>,
+    },
+    /// A minisign key the user gave does not stand behind the file.
+    #[error("the file does not match the signature beside it, checked with {whose}")]
+    SignatureMismatch {
+        whose: String,
         /// Where the file that did not match was kept, under a name that says so.
         kept: Option<std::path::PathBuf>,
     },
@@ -83,5 +92,14 @@ impl Error {
             Error::Status { retry_after, .. } => *retry_after,
             _ => None,
         }
+    }
+}
+
+fn integrity_words(expected: &str, actual: &str, whose: Option<&str>) -> String {
+    match whose {
+        Some(store) => {
+            format!("{store} lists another hash for this file: it lists {expected}, the file has {actual}")
+        }
+        None => format!("the file does not match its checksum: expected {expected}, got {actual}"),
     }
 }

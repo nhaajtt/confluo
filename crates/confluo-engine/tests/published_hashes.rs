@@ -126,7 +126,8 @@ async fn a_lookup_that_cannot_be_answered_is_said_and_the_download_still_finishe
     assert_file(&r, seed, size);
     let p = proof_of(&r);
     assert!(has(&p, Kind::NotChecked, "Not checked"), "{p:?}");
-    assert!(has(&p, Kind::Nothing, "Nothing to check it against"), "{p:?}");
+    // Nobody knows that nothing exists when the question could not be asked, so it is not said.
+    assert!(!p.findings.iter().any(|f| f.kind == Kind::Nothing), "{p:?}");
     assert!(!p.findings.iter().any(|f| matches!(f.kind, Kind::Matches | Kind::MatchesSameServer)));
 }
 

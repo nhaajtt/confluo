@@ -302,7 +302,8 @@ async fn small_remembered(
             memory::Said::Refused(c) => Got::Refused(c),
         });
     }
-    if !list && !memory::worth_asking(folder, what) {
+    // A signature file is only ever asked for when the user gave a key: that is always worth asking.
+    if !list && !matches!(what, Beside::Minisig) && !memory::worth_asking(folder, what) {
         return None;
     }
     let got = small(slot, bind, url, opts, cap).await;

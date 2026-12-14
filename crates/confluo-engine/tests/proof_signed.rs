@@ -48,7 +48,7 @@ fn has(f: &[Finding], kind: Kind, words: &str) -> bool {
 #[test]
 fn a_real_github_release_record_shows_the_repository_that_published_the_file() {
     let out = sigstore::verify(&cli_bundle(), &hex_sha(CLI_FILE), Some(&repo("cli", "cli")));
-    assert_eq!(out, Outcome::Published { repo: "cli/cli".into() });
+    assert_eq!(out, Outcome::Published { repo: "cli/cli".into(), tag: Some("v2.107.0".into()) });
 }
 
 #[test]
@@ -122,6 +122,7 @@ fn inputs<'a>(path: &'a std::path::Path, link: &'a Url, attest: Attest) -> Input
         key: None,
         lookups: true,
         attest,
+        minisign_done: None,
     }
 }
 
@@ -139,7 +140,7 @@ fn the_sentence_for_a_github_attestation_says_what_was_shown_and_no_more() {
     assert_eq!(f[0].kind, Kind::Signed);
     assert_eq!(
         f[0].text,
-        "Published as a release of the repository cli/cli on GitHub, as GitHub's own signed release record shows."
+        "Published in release v2.107.0 of the repository cli/cli on GitHub, as GitHub's own signed release record shows."
     );
     assert!(!f[0].text.to_lowercase().contains("safe"));
 }
@@ -319,25 +320,6 @@ async fn an_unsigned_file_is_normal_and_a_key_with_no_signature_file_is_said() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_signature_for_other_bytes_is_a_warning_through_the_whole_download() {
-    let (size, seed) = (MIB, 103);
-    let srv = Server::local(Behavior {
-        size,
-        seed,
-        documents: docs(&[("/file.minisig", MINISIGN_SIG.as_bytes().to_vec())]),
-        ..Default::default()
-    })
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = spec(dir.path(), &[srv.url()]);
-    s.minisign_key = Some(MINISIGN_KEY.into());
-    let r = run_with(s, cfg_lookups()).await;
-    assert_file(&r, seed, size);
-    let p = proof_of(&r);
-    assert!(has(&p.findings, Kind::Broken, "checked with the key you entered"), "{p:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_new_requests_stay_off_with_the_switch_and_carry_nothing_of_the_link() {
     let (size, seed) = (MIB, 104);
     let srv = Server::local(Behavior {
@@ -395,7 +377,7 @@ async fn github_is_asked_with_the_hash_only_and_a_refusal_is_worded() {
     assert_eq!(b.len(), 1);
     assert_eq!(
         sigstore::verify(&b[0], &hex_sha(CLI_FILE), Some(&repo("cli", "cli"))),
-        Outcome::Published { repo: "cli/cli".into() }
+        Outcome::Published { repo: "cli/cli".into(), tag: Some("v2.107.0".into()) }
     );
 }
 

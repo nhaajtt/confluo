@@ -31,12 +31,22 @@ pub enum Verdict {
     Unknown,
     /// A signature is there and does not hold: a plain warning.
     Broken { subject: Option<String>, why: &'static str },
+    /// A signature whose certificate no authority Windows trusts stands behind: the name in it
+    /// is only what its maker wrote, so it is never worded as "signed by".
+    Unvouched { name: Option<String>, why: &'static str },
     /// The signer cannot be checked now, for this reason.
     NotChecked { subject: Option<String>, why: String },
 }
 
-/// How long Windows may take (a revocation server can be slow).
+/// How long Windows may take for a small file (a revocation server can be slow).
 pub const TIME_LIMIT: Duration = Duration::from_secs(25);
+
+/// How long Windows may take for a file of this size: the time for a small one, and one more
+/// second for every 50 MiB, because Windows reads the whole file to hash it (a 5 GB installer on a
+/// hard disk takes longer than a 5 MB one).
+pub fn limit_for(size: u64) -> Duration {
+    TIME_LIMIT + Duration::from_secs(size / (50 << 20))
+}
 
 /// Extensions of files that carry Authenticode signatures.
 pub fn applies_to(name: &str) -> bool {
@@ -84,19 +94,20 @@ pub fn classify(code: i32, last_error: u32, subject: Option<String>, network: bo
             ) {
                 Verdict::Unsigned
             } else {
-                Verdict::Broken { subject, why: "it carries a signature that Windows could not read" }
+                Verdict::Broken { subject, why: "Windows could not read it" }
             }
         }
         TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => Verdict::Unknown,
         TRUST_E_BAD_DIGEST => Verdict::Broken {
             subject,
-            why: "its signature does not match the file: the bytes were changed after it was signed, or the file is damaged",
+            why: "the file does not match it: the bytes were changed after it was signed, or the file is damaged",
         },
         TRUST_E_CERT_SIGNATURE => Verdict::Broken { subject, why: "the signature in the file is damaged" },
         CERT_E_REVOKED => Verdict::Broken { subject, why: "the certificate it was signed with was revoked" },
-        CERT_E_EXPIRED => {
-            not_checked("the signing certificate has expired and nothing time-stamps the signature")
-        }
+        CERT_E_EXPIRED => Verdict::Unvouched {
+            name: subject,
+            why: "its certificate has expired and nothing time-stamps the signature, so no authority Windows trusts stands behind it now",
+        },
         CRYPT_E_REVOCATION_OFFLINE => not_checked(if network {
             "Windows could not reach the server that says whether the signing certificate was revoked"
         } else {
@@ -106,14 +117,22 @@ pub fn classify(code: i32, last_error: u32, subject: Option<String>, network: bo
             not_checked("the signing certificate gives no way to check whether it was revoked")
         }
         CERT_E_UNTRUSTEDROOT | CERT_E_UNTRUSTEDCA => {
-            not_checked("its certificate does not lead to a publisher Windows trusts")
+            Verdict::Unvouched { name: subject, why: "no authority Windows trusts stands behind it" }
         }
-        CERT_E_CHAINING => not_checked("the chain of its certificate is incomplete"),
+        CERT_E_CHAINING => Verdict::Unvouched {
+            name: subject,
+            why: "its certificates do not lead to an authority Windows trusts",
+        },
+        // Windows itself says no: an answer, not a gap.
         TRUST_E_EXPLICIT_DISTRUST | TRUST_E_SUBJECT_NOT_TRUSTED => {
-            not_checked("this PC is set not to trust that publisher")
+            Verdict::Broken { subject, why: "Windows does not trust the publisher of this signature" }
         }
-        CERT_E_PURPOSE => not_checked("its certificate is not meant for signing programs"),
-        TRUST_E_TIME_STAMP => not_checked("the time stamp on the signature is not valid"),
+        CERT_E_PURPOSE => {
+            Verdict::Unvouched { name: subject, why: "its certificate is not meant for signing programs" }
+        }
+        TRUST_E_TIME_STAMP => {
+            Verdict::Unvouched { name: subject, why: "the time stamp on the signature is not valid" }
+        }
         other => Verdict::NotChecked {
             subject,
             why: format!("Windows did not accept the signature (code 0x{other:08X})"),
@@ -153,7 +172,8 @@ pub fn subject_of(der: &[u8]) -> Option<String> {
 /// Asks Windows about the file at `path`, with a time limit. `network`: whether revocation
 /// may be looked up on the network (the lookup switch). `None` where there is no Windows.
 pub fn check(path: &Path, network: bool) -> Option<Verdict> {
-    check_within(path, network, TIME_LIMIT)
+    let size = std::fs::metadata(path).map_or(0, |m| m.len());
+    check_within(path, network, limit_for(size))
 }
 
 #[cfg(windows)]
@@ -180,6 +200,9 @@ pub fn check_within(_path: &Path, _network: bool, _limit: Duration) -> Option<Ve
 }
 
 #[cfg(windows)]
+pub use imp::open_shared;
+
+#[cfg(windows)]
 mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
@@ -191,10 +214,17 @@ mod imp {
 
     pub fn check(path: &Path, network: bool) -> Verdict {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // The file is opened here, letting everybody else read, write, rename and delete it
+        // meanwhile: Windows would open it without letting anyone move it.
+        let held = open_shared(path).ok();
         // SAFETY: plain C structs for which all-zero is the documented empty value.
         let mut file: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
         file.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
         file.pcwszFilePath = wide.as_ptr();
+        if let Some(f) = &held {
+            use std::os::windows::io::AsRawHandle;
+            file.hFile = f.as_raw_handle().cast();
+        }
         let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
         data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
         // No window, ever.
@@ -221,6 +251,14 @@ mod imp {
             WinVerifyTrust(std::ptr::null_mut(), &mut action, (&mut data as *mut WINTRUST_DATA).cast())
         };
         classify(code, last, subject, network)
+    }
+
+    /// Opens the file for reading with every kind of sharing, so that the owner can still move,
+    /// rename or open it while Windows reads it.
+    pub fn open_shared(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        std::fs::OpenOptions::new().read(true).share_mode(7).open(path)
     }
 
     /// The signer's name from the state Windows kept.
@@ -287,8 +325,9 @@ mod tests {
 
     #[test]
     fn an_expired_or_revoked_certificate_is_never_passed() {
-        let Verdict::NotChecked { why, .. } = v(CERT_E_EXPIRED, 0, Some("X"), true) else { panic!() };
+        let Verdict::Unvouched { why, name } = v(CERT_E_EXPIRED, 0, Some("X"), true) else { panic!() };
         assert!(why.contains("expired") && why.contains("time-stamps"), "{why}");
+        assert_eq!(name.as_deref(), Some("X"));
         assert!(
             matches!(v(CERT_E_REVOKED, 0, Some("X"), true), Verdict::Broken { why, .. } if why.contains("revoked"))
         );
@@ -308,9 +347,31 @@ mod tests {
 
     #[test]
     fn an_untrusted_root_and_every_unknown_code_are_not_checked_not_passed() {
-        assert!(matches!(v(CERT_E_UNTRUSTEDROOT, 0, Some("X"), true), Verdict::NotChecked { .. }));
+        assert!(matches!(v(CERT_E_UNTRUSTEDROOT, 0, Some("X"), true), Verdict::Unvouched { .. }));
+        assert!(matches!(v(CERT_E_CHAINING, 0, Some("X"), true), Verdict::Unvouched { .. }));
         let Verdict::NotChecked { why, .. } = v(0x8007_0005, 0, None, true) else { panic!() };
         assert!(why.contains("0x80070005"), "{why}");
+    }
+
+    /// Windows saying no is an answer, not a gap in what was checked.
+    #[test]
+    fn windows_refusing_a_publisher_is_a_plain_warning() {
+        for code in [TRUST_E_EXPLICIT_DISTRUST, TRUST_E_SUBJECT_NOT_TRUSTED] {
+            let Verdict::Broken { why, subject } = v(code, 0, Some("Example Corp"), true) else {
+                panic!("{code:#x}")
+            };
+            assert_eq!(why, "Windows does not trust the publisher of this signature");
+            assert_eq!(subject.as_deref(), Some("Example Corp"));
+        }
+    }
+
+    #[test]
+    fn the_time_allowed_grows_with_the_size_of_the_file() {
+        assert_eq!(limit_for(0), TIME_LIMIT);
+        assert_eq!(limit_for(5 << 20), TIME_LIMIT);
+        let five_gb = limit_for(5 << 30);
+        assert!(five_gb >= Duration::from_secs(120) && five_gb <= Duration::from_secs(140), "{five_gb:?}");
+        assert!(limit_for(u64::MAX) < Duration::from_secs(1 << 40));
     }
 
     #[test]

@@ -47,16 +47,16 @@ pub fn verify(sig_file: &[u8], key_text: &str, file: &Path) -> Outcome {
         return Outcome::NotChecked("the key is not a minisign public key".into());
     };
     let Ok(text) = std::str::from_utf8(sig_file) else {
-        return Outcome::NotChecked("the signature file could not be read".into());
+        return Outcome::NotChecked("it could not be read".into());
     };
     let Ok(sig) = Signature::decode(text) else {
-        return Outcome::NotChecked("the signature file could not be read".into());
+        return Outcome::NotChecked("it could not be read".into());
     };
     let mut stream = match key.verify_stream(&sig) {
         Ok(s) => s,
         Err(minisign_verify::Error::UnsupportedLegacyMode) => {
             return Outcome::NotChecked(
-                "the signature is in minisign's old format, which signs the whole file in memory".into(),
+                "it was made in minisign's old format, which Confluo does not read".into(),
             );
         }
         Err(minisign_verify::Error::UnexpectedAlgorithm) => {

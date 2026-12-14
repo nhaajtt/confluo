@@ -61,7 +61,7 @@ proptest! {
     #[test]
     fn signatures_with_the_right_shape(a in "[A-Za-z0-9+/=]{0,120}", b in "[A-Za-z0-9+/=]{0,100}", k in "[A-Za-z0-9+/=]{0,60}") {
         minisign_texts(format!("untrusted comment: x\n{a}\ntrusted comment: y\n{b}").as_bytes());
-        minisign_texts(format!("{k}").as_bytes());
+        minisign_texts(k.as_bytes());
         minisign_texts(format!("untrusted comment: key\n{k}").as_bytes());
     }
 

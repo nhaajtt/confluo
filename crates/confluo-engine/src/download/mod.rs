@@ -574,6 +574,7 @@ pub async fn download(
         flush_ms: 0,
         notes: notes.to_vec(),
         read_by: None,
+        placed: None,
     };
 
     // ---- Probe, retrying over every route until one answers. ----
@@ -836,6 +837,8 @@ pub async fn download(
     let mut last_error: Option<String> = None;
     let mut routes_dirty = true;
 
+    // The routes as they were at the last tick, so the snapshots after it still show them.
+    let mut last_routes: Vec<RouteSnapshot> = Vec::new();
     let stop: Result<Command> = 'run: loop {
         if routes_dirty {
             routes_dirty = false;
@@ -1267,6 +1270,7 @@ pub async fn download(
                 error: r.error.clone(),
             });
         }
+        last_routes = route_snaps.clone();
         on_snapshot(Snapshot {
             phase,
             file_name: paths.name.clone(),
@@ -1285,6 +1289,7 @@ pub async fn download(
             flush_ms,
             notes: notes.clone(),
             read_by: ctx.read_by.lock().unwrap().clone(),
+            placed: None,
         });
     };
 
@@ -1418,12 +1423,18 @@ pub async fn download(
             if let Some(expected) =
                 expected.as_ref().filter(|c| actual.as_deref().is_some_and(|a| c.hex != a))
             {
-                return Err(not_the_file(&spec, &paths, expected.hex.clone(), actual.unwrap_or_default()));
+                return Err(not_the_file(
+                    &spec,
+                    &paths,
+                    expected.hex.clone(),
+                    actual.unwrap_or_default(),
+                    None,
+                ));
             }
             // A store's own digest is made from the file itself, not a list beside it that
             // can be stale: a file that does not match is a failure, after one more ask.
             let ask_bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
-            if let Some((hex, got)) = store_disagrees(
+            if let Some((hex, got, store)) = store_disagrees(
                 &paths.part,
                 hash_alg,
                 actual.as_deref(),
@@ -1434,7 +1445,7 @@ pub async fn download(
             )
             .await
             {
-                return Err(not_the_file(&spec, &paths, hex, got));
+                return Err(not_the_file(&spec, &paths, hex, got, Some(store.to_string())));
             }
             let file_sha256 = actual.filter(|_| hash_alg == Some(Algorithm::Sha256));
             let beside_bundle = found.bundle.take();
@@ -1454,6 +1465,23 @@ pub async fn download(
                 senders_known,
             )
             .await?;
+            // A minisign key the user gave is a check the user asked for: a signature that does
+            // not hold keeps the file aside, like a wrong checksum, before it gets its name.
+            let minisign_done = match (&key, beside_minisig.as_deref()) {
+                (Some((k, _)), Some(sig)) => {
+                    let (sig, k, part) = (sig.to_vec(), k.clone(), paths.part.clone());
+                    tokio::task::spawn_blocking(move || crate::proof::minisign::verify(&sig, &k, &part))
+                        .await
+                        .ok()
+                }
+                _ => None,
+            };
+            if let (Some(crate::proof::minisign::Outcome::Broken), Some((_, from))) = (&minisign_done, &key) {
+                return Err(not_the_signature(&spec, &paths, crate::proof::signed::whose_key(from)));
+            }
+            // From the Internet, before the file has its final name: a move keeps the mark, so there is
+            // no moment in which the finished file can be opened without the warning of Windows.
+            disk::mark_from_internet(&paths.part, &primary.url);
             // The name was free when the download started; it may not be any more, and
             // another program may take it this very moment. The move never replaces.
             let (from, dir, name) = (paths.part.clone(), spec.dir.clone(), paths.name.clone());
@@ -1461,6 +1489,24 @@ pub async fn download(
                 .await
                 .map_err(|e| Error::Disk(std::io::Error::other(e)))?
                 .map_err(Error::Disk)?;
+            // A file system that dropped the mark on the move gets it again, before anything else.
+            if !disk::has_mark(&dest) {
+                disk::mark_from_internet(&dest, &primary.url);
+            }
+            // The file is finished from here on: a quit or a crash in the next seconds must not
+            // start a second download, so the journal goes and the row is told where the file is.
+            journal::remove(&paths.journal);
+            {
+                let mut s = blank(Phase::Verifying, &notes);
+                s.file_name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                s.size = Some(total);
+                s.done = total;
+                s.resumable = !whole;
+                s.notes.push("Checking who made the file".into());
+                s.placed = Some(dest.clone());
+                s.routes = last_routes.clone();
+                on_snapshot(s);
+            }
             // Who made it: asked of the finished file under its final name, away from the async threads.
             let signed = signers(
                 &cfg,
@@ -1469,6 +1515,7 @@ pub async fn download(
                 sha_for_signers,
                 beside_bundle,
                 beside_minisig,
+                minisign_done,
                 key,
                 &ctx.opts,
                 bind_for_signers,
@@ -1476,8 +1523,6 @@ pub async fn download(
             .await;
             let mut proof = proof;
             crate::proof::signed::merge(&mut proof, signed);
-            disk::mark_from_internet(&dest, &primary.url);
-            journal::remove(&paths.journal);
             Ok(Outcome::Completed { path: dest, size: total, proof })
         }
         Ok(Command::Cancel) => {
@@ -1559,7 +1604,23 @@ async fn whole_file_matches(
 
 /// The file does not match a hash that was meant for it as a whole: it is not thrown away,
 /// but kept under a name that cannot be opened by mistake, and the list offers to fetch it again.
-fn not_the_file(spec: &Spec, paths: &Paths, expected: String, actual: String) -> Error {
+fn not_the_file(
+    spec: &Spec,
+    paths: &Paths,
+    expected: String,
+    actual: String,
+    whose: Option<String>,
+) -> Error {
+    Error::Integrity { expected, actual, whose, kept: keep_aside(spec, paths) }
+}
+
+/// A signature the user asked to be checked does not hold: the file is kept aside.
+fn not_the_signature(spec: &Spec, paths: &Paths, whose: String) -> Error {
+    Error::SignatureMismatch { whose, kept: keep_aside(spec, paths) }
+}
+
+/// Moves a file that failed a check the user asked for out of the way, under a name that says so.
+fn keep_aside(spec: &Spec, paths: &Paths) -> Option<PathBuf> {
     journal::remove(&paths.journal);
     let kept_name = name::unique(&spec.dir, &format!("{}.does-not-match", paths.name), Path::exists);
     let kept = spec.dir.join(kept_name);
@@ -1567,7 +1628,7 @@ fn not_the_file(spec: &Spec, paths: &Paths, expected: String, actual: String) ->
     if kept.is_none() {
         let _ = std::fs::remove_file(&paths.part);
     }
-    Error::Integrity { expected, actual, kept }
+    kept
 }
 
 /// `Some((the store's hash, the file's))` when a store's own digest for this file does not
@@ -1580,7 +1641,7 @@ async fn store_disagrees(
     plan: Option<crate::proof::stores::Plan>,
     opts: &RequestOptions,
     bind: Option<BindSpec>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, &'static str)> {
     use crate::proof::Trust;
     async fn digest(
         part: &Path,
@@ -1604,6 +1665,7 @@ async fn store_disagrees(
     }
     // Ask the store again before judging.
     let plan = plan?;
+    let store = plan.store.name();
     crate::proof::lookup::forget_store(&plan);
     let mut again = crate::proof::Discovery::default();
     let mut slot = None;
@@ -1621,11 +1683,11 @@ async fn store_disagrees(
                 found.listed.extend(again.listed);
                 None
             } else {
-                Some((now.hex, got_now))
+                Some((now.hex, got_now, store))
             }
         }
         // The store cannot be asked now: the first answer stands.
-        None => Some((said.hex, got)),
+        None => Some((said.hex, got, store)),
     }
 }
 
@@ -1639,6 +1701,7 @@ async fn signers(
     sha256: Option<String>,
     beside_bundle: Option<Vec<u8>>,
     beside_minisig: Option<Vec<u8>>,
+    minisign_done: Option<crate::proof::minisign::Outcome>,
     key: Option<(String, crate::proof::signed::KeyFrom)>,
     opts: &RequestOptions,
     bind: Option<BindSpec>,
@@ -1669,6 +1732,7 @@ async fn signers(
             sha256: sha256.as_deref(),
             beside_bundle: beside_bundle.as_deref(),
             beside_minisig: beside_minisig.as_deref(),
+            minisign_done,
             key: key.as_ref().map(|(k, f)| (k.as_str(), f.clone())),
             lookups,
             attest,

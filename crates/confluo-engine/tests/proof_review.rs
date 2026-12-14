@@ -338,9 +338,11 @@ async fn a_store_digest_that_does_not_match_fails_the_download_after_one_more_as
     let c = Config { store_plan: Some(plan_at(&srv)), ..cfg_lookups() };
     let r = run_with(spec(dir.path(), &[srv.url()]), c).await;
     match &r.result {
-        Err(Error::Integrity { kept: Some(k), expected, .. }) => {
+        Err(e @ Error::Integrity { kept: Some(k), expected, whose, .. }) => {
             assert!(k.to_string_lossy().ends_with(".does-not-match"), "{k:?}");
             assert_eq!(expected, &"ef".repeat(32));
+            assert_eq!(whose.as_deref(), Some("GitHub"));
+            assert!(e.to_string().starts_with("GitHub lists another hash for this file"), "{e}");
             assert!(k.exists());
         }
         other => panic!("{other:?}"),

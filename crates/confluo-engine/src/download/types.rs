@@ -203,4 +203,8 @@ pub struct Snapshot {
     /// Set when a certificate authority outside the public list vouches for the
     /// connection (named here): whoever controls it can read the download.
     pub read_by: Option<String>,
+    /// Set once the file is in its place under its final name: from then on it is a
+    /// finished file, and only the lines about who made it are still on their way.
+    #[serde(skip)]
+    pub placed: Option<std::path::PathBuf>,
 }
