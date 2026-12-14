@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluo_engine::dns::os::{ech_list, https_rdata};
+use confluo_engine::dns::os::{ech_list, https_rdata, https_record};
 use confluo_engine::dns::{Found, Reject, Resolved, Resolver, SEVERAL, TYPE_A, TYPE_AAAA, TYPE_HTTPS, Via};
 use confluo_net::BindSpec;
 
@@ -284,4 +284,93 @@ fn windows_hands_over_the_ech_keys_of_a_site_that_publishes_them() {
     let ech = got.ech.expect("the record of this name carries keys");
     eprintln!("ech list of {} bytes: {:02x?}", ech.len(), &ech[..ech.len().min(12)]);
     assert!(ech.len() > 8 && usize::from(u16::from_be_bytes([ech[0], ech[1]])) == ech.len() - 2);
+}
+
+/// Made-up memory: regions at fixed addresses; a read outside them fails, as it must.
+fn arena(regions: Vec<(usize, Vec<u8>)>) -> impl Fn(usize, &mut [u8]) -> bool {
+    move |addr, out| {
+        regions.iter().any(|(base, bytes)| {
+            addr >= *base && addr - base + out.len() <= bytes.len() && {
+                out.copy_from_slice(&bytes[addr - base..addr - base + out.len()]);
+                true
+            }
+        })
+    }
+}
+
+/// The parsed structure Windows documents, laid out as C does it, with its pieces in made-up memory.
+fn parsed_record(priority: u16, target: &[u8], key: u16, value: &[u8]) -> (Vec<u8>, Vec<(usize, Vec<u8>)>) {
+    const W: usize = std::mem::size_of::<usize>();
+    let (t, p, v) = (0x10000usize, 0x20000usize, 0x30000usize);
+    let mut rec = [0u8; 4 * W];
+    rec[..2].copy_from_slice(&priority.to_ne_bytes());
+    rec[W..2 * W].copy_from_slice(&(if target.is_empty() { 0 } else { t }).to_ne_bytes());
+    rec[2 * W..2 * W + 2].copy_from_slice(&1u16.to_ne_bytes());
+    rec[3 * W..].copy_from_slice(&p.to_ne_bytes());
+    let rec = rec[..if W == 8 { 32 } else { 16 }].to_vec();
+    let mut param = vec![0u8; 2 * W];
+    param[..2].copy_from_slice(&key.to_ne_bytes());
+    param[W..].copy_from_slice(&v.to_ne_bytes());
+    let mut val = (value.len() as u16).to_ne_bytes().to_vec();
+    val.extend_from_slice(value);
+    let mut tz = target.to_vec();
+    tz.push(0);
+    (rec, vec![(t, tz), (p, param), (v, val)])
+}
+
+#[test]
+fn an_https_record_in_windows_parsed_shape_is_read_through_its_pointers() {
+    let cfg = [0u8, 3, 1, 2, 3];
+    let (rec, mem) = parsed_record(1, b"", 5, &cfg);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem)), Some((1, cfg.to_vec())));
+    let (rec, mem) = parsed_record(1, b"files.example.test", 5, &[1, 2, 3]);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem)), Some((1, vec![0, 3, 1, 2, 3])));
+    // Doubt gives nothing: another target, an alias, another parameter, a pointer that cannot be read.
+    let (rec, mem) = parsed_record(1, b"other.example.test", 5, &cfg);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem)), None);
+    let (rec, mem) = parsed_record(0, b"", 5, &cfg);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem)), None);
+    let (rec, mem) = parsed_record(1, b"", 1, &cfg);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem)), None);
+    let (rec, mem) = parsed_record(1, b"", 5, &cfg);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(mem[..2].to_vec())), None);
+    assert_eq!(https_record(&rec, "files.example.test", &arena(vec![])), None);
+}
+
+#[test]
+fn a_record_of_the_structure_size_that_is_wire_bytes_gives_no_ech() {
+    let size = if std::mem::size_of::<usize>() == 8 { 32 } else { 16 };
+    // Bytes that are plainly not pointers: nothing is read from them, nothing comes out.
+    let mut wire = vec![0, 1, 0, 0, 5, 0, 7, 0, 3, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0];
+    wire.resize(size, 0xff);
+    assert_eq!(https_record(&wire, "files.example.test", &arena(vec![])), None);
+    // The wire shape of any other length is still read as before.
+    let rr: Vec<u8> = vec![0, 1, 0, 0, 5, 0, 9, 0, 7, 1, 2, 3, 4, 5, 6, 7];
+    assert_ne!(rr.len(), size);
+    assert_eq!(https_record(&rr, "x.test", &arena(vec![])), Some((1, vec![0, 7, 1, 2, 3, 4, 5, 6, 7])));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dead_network_cannot_use_up_the_threads_waiting_on_windows() {
+    let (r, w) = world(|_, _, _| {
+        std::thread::sleep(Duration::from_millis(1500));
+        Err(Reject::NotAnswered)
+    });
+    r.set_networks_in_use(2);
+    let mut jobs = Vec::new();
+    for i in 0..30u32 {
+        let r = r.clone();
+        jobs.push(tokio::spawn(async move {
+            let t = Instant::now();
+            let got = r.resolve(Some(&bind(100 + i)), "files.example.test", 443, false, false).await.unwrap();
+            (matches!(got.via, Via::System(_)), t.elapsed())
+        }));
+    }
+    for j in jobs {
+        let (system, _) = j.await.unwrap();
+        assert!(system, "every one is answered by the system in the end");
+    }
+    let asked = w.count.load(Ordering::SeqCst);
+    assert!(asked <= confluo_engine::dns::MAX_WAITING, "{asked} questions waited inside Windows at once");
+    assert!(asked > 0);
 }

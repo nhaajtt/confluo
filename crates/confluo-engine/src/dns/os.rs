@@ -140,7 +140,8 @@ fn read_records(
                 found.addrs.push(IpAddr::from(a));
             }
             t if t == DNS_TYPE_HTTPS => {
-                // Windows hands over the record as it came on the wire.
+                // The data is either the record as it came on the wire or Windows' parsed structure;
+                // its length says which (see `https_record`).
                 // SAFETY: `wDataLength` bytes of the record's own data follow the header.
                 let raw = unsafe {
                     std::slice::from_raw_parts(
@@ -148,7 +149,7 @@ fn read_records(
                         usize::from(r.wDataLength),
                     )
                 };
-                if let Some((priority, ech)) = https_rdata(raw, name)
+                if let Some((priority, ech)) = https_record(raw, name, &read_memory)
                     && best.is_none_or(|b| priority < b)
                 {
                     found.ech = Some(ech);
@@ -165,6 +166,111 @@ fn read_records(
         return Err(Reject::Empty);
     }
     Ok(found)
+}
+
+/// Reads memory of this process without ever faulting: false where it cannot be read.
+#[cfg(windows)]
+fn read_memory(addr: usize, out: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut got = 0usize;
+    // SAFETY: the call checks the address itself and reports failure; `out` is valid for its length.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), addr as *const _, out.as_mut_ptr().cast(), out.len(), &mut got)
+    };
+    ok != 0 && got == out.len()
+}
+
+/// Windows' parsed form of an HTTPS record (`DNS_SVCB_DATA`) and its parameters, as C lays them out.
+#[repr(C)]
+struct SvcbData {
+    priority: u16,
+    target: usize,
+    n_params: u16,
+    params: usize,
+}
+
+#[repr(C)]
+struct SvcbParam {
+    key: u16,
+    value: usize,
+}
+
+const SVCB_PARAMS_MAX: usize = 32;
+
+/// The data of an HTTPS record in either shape Windows may hand over. The wire form (RFC 9460) is
+/// what Windows 11 gives today. The Windows SDK also documents a parsed structure whose data is
+/// exactly `size_of::<SvcbData>()` bytes of pointers; a record of that length is read as that
+/// structure, every pointer through `read` (which must fail instead of faulting), and anything
+/// that does not look right gives no ECH at all. A wire record of exactly that length is thereby
+/// lost too: no ECH is the safe side of the doubt.
+pub fn https_record(
+    raw: &[u8],
+    name: &str,
+    read: &dyn Fn(usize, &mut [u8]) -> bool,
+) -> Option<(u16, Vec<u8>)> {
+    if raw.len() != std::mem::size_of::<SvcbData>() {
+        return https_rdata(raw, name);
+    }
+    use std::mem::{align_of, offset_of, size_of};
+    let word = |at: usize| -> usize {
+        let mut b = [0u8; size_of::<usize>()];
+        b.copy_from_slice(&raw[at..at + size_of::<usize>()]);
+        usize::from_ne_bytes(b)
+    };
+    let priority =
+        u16::from_ne_bytes([raw[offset_of!(SvcbData, priority)], raw[offset_of!(SvcbData, priority) + 1]]);
+    let n = usize::from(u16::from_ne_bytes([
+        raw[offset_of!(SvcbData, n_params)],
+        raw[offset_of!(SvcbData, n_params) + 1],
+    ]));
+    let (target, params) = (word(offset_of!(SvcbData, target)), word(offset_of!(SvcbData, params)));
+    let sane = |p: usize| p >= 0x10000 && p.is_multiple_of(align_of::<usize>());
+    if priority == 0 || n == 0 || n > SVCB_PARAMS_MAX || !sane(params) {
+        return None;
+    }
+    if target != 0 {
+        let mut text = Vec::new();
+        loop {
+            let mut b = [0u8; 1];
+            if text.len() > 253 || !read(target + text.len(), &mut b) {
+                return None;
+            }
+            if b[0] == 0 {
+                break;
+            }
+            text.push(b[0]);
+        }
+        let text = String::from_utf8_lossy(&text);
+        let text = text.trim_end_matches('.');
+        if !text.is_empty() && !text.eq_ignore_ascii_case(name.trim_end_matches('.')) {
+            return None;
+        }
+    }
+    for i in 0..n {
+        let mut one = [0u8; size_of::<SvcbParam>()];
+        if !read(params + i * size_of::<SvcbParam>(), &mut one) {
+            return None;
+        }
+        let key = u16::from_ne_bytes([one[0], one[1]]);
+        if key != 5 {
+            continue;
+        }
+        let mut v = [0u8; size_of::<usize>()];
+        v.copy_from_slice(&one[offset_of!(SvcbParam, value)..][..size_of::<usize>()]);
+        let value = usize::from_ne_bytes(v);
+        let mut len = [0u8; 2];
+        if !sane(value) || !read(value, &mut len) {
+            return None;
+        }
+        let len = usize::from(u16::from_ne_bytes(len));
+        if len == 0 || len > MAX_ECH {
+            return None;
+        }
+        let mut list = vec![0u8; len];
+        return read(value + 2, &mut list).then(|| (priority, ech_list(&list)));
+    }
+    None
 }
 
 /// Reads an HTTPS record (RFC 9460) as it is on the wire: its priority and its ECH configuration

@@ -125,7 +125,15 @@ pub fn https_record(data: &[u8]) {
         Some((_, rest)) => ("", rest),
         None => ("", data),
     };
-    if let Some((priority, list)) = crate::dns::os::https_rdata(raw, name) {
+    // Pointers inside a parsed-shape record point into the input itself, from 0x10000 on.
+    let read = |addr: usize, out: &mut [u8]| -> bool {
+        let Some(at) = addr.checked_sub(0x10000) else { return false };
+        data.get(at..at.saturating_add(out.len())).is_some_and(|src| {
+            out.copy_from_slice(src);
+            true
+        })
+    };
+    if let Some((priority, list)) = crate::dns::os::https_record(raw, name, &read) {
         assert!(priority != 0);
         assert!(list.len() >= 3 && list.len() <= 2050);
         assert_eq!(usize::from(u16::from_be_bytes([list[0], list[1]])), list.len() - 2);

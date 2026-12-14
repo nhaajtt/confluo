@@ -78,12 +78,33 @@ struct Silence {
     aside_until: Option<Instant>,
 }
 
+/// Most questions that may wait inside Windows at once.
+pub const MAX_WAITING: usize = 12;
+
+/// One question waiting inside Windows; given back when the call returns, not when we stop waiting.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(n: &Arc<AtomicUsize>) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Self(n.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Resolves names per network. Cheap to share.
 pub struct Resolver {
     on: AtomicBool,
     /// How many networks downloads use right now.
     networks: AtomicUsize,
     silence: Mutex<HashMap<u32, Silence>>,
+    /// Questions now waiting inside a blocking call.
+    waiting: Arc<AtomicUsize>,
     ask_override: Mutex<Option<AskStub>>,
     system_override: Mutex<Option<SystemStub>>,
     pub counts: Counts,
@@ -132,6 +153,7 @@ impl Resolver {
             on: AtomicBool::new(on),
             networks: AtomicUsize::new(1),
             silence: Mutex::new(HashMap::new()),
+            waiting: Arc::new(AtomicUsize::new(0)),
             ask_override: Mutex::new(None),
             system_override: Mutex::new(None),
             counts: Counts::default(),
@@ -242,6 +264,11 @@ impl Resolver {
         let Some(asker) = self.asker() else {
             return system("this system cannot ask through a network").await;
         };
+        // A call into Windows holds a pool thread until Windows gives up; a dead network must not
+        // use the pool up, so beyond a few waiting questions the system answers at once.
+        if self.waiting.load(Ordering::Relaxed) + 3 > MAX_WAITING {
+            return system("many questions were still waiting on Windows").await;
+        }
         if self.aside(bind.index) {
             return system("this network gave no answer a moment ago").await;
         }
@@ -322,10 +349,14 @@ impl Resolver {
     ) -> std::result::Result<Found, Reject> {
         let jobs = types.iter().map(|t| {
             let (asker, name, t) = (asker.clone(), name.to_owned(), *t);
+            let slot = Slot::take(&self.waiting);
             async move {
-                tokio::task::spawn_blocking(move || asker(index, &name, t))
-                    .await
-                    .unwrap_or(Err(Reject::Failed))
+                tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    asker(index, &name, t)
+                })
+                .await
+                .unwrap_or(Err(Reject::Failed))
             }
         });
         let results =
