@@ -80,7 +80,89 @@ unsafe fn wide(p: *const u16) -> String {
     }
 }
 
+/// What the Network List Manager says about one adapter's network.
+struct NetInfo {
+    network: String,
+    cost: u32,
+}
+
+fn guid_text(g: &windows::core::GUID) -> String {
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    )
+}
+
+/// The network name and cost of every adapter, by adapter name (its GUID in braces).
+/// COM wants its own thread and its own initialisation, so this runs on a short-lived one.
+fn network_list() -> std::collections::HashMap<String, NetInfo> {
+    use windows::Win32::Networking::NetworkListManager::{
+        INetworkConnectionCost, INetworkListManager, NetworkListManager,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    };
+    use windows::core::Interface as _;
+    let work = || -> windows::core::Result<std::collections::HashMap<String, NetInfo>> {
+        let mut out = std::collections::HashMap::new();
+        // SAFETY: plain COM calls on interfaces created here, on the thread that initialised COM.
+        unsafe {
+            let list: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
+            let connections = list.GetNetworkConnections()?;
+            loop {
+                let mut one = [None];
+                let mut got = 0u32;
+                connections.Next(&mut one, Some(&raw mut got))?;
+                let Some(connection) = one[0].take().filter(|_| got > 0) else { break };
+                let Ok(id) = connection.GetAdapterId() else { continue };
+                let network = connection
+                    .GetNetwork()
+                    .and_then(|n| n.GetName())
+                    .map(|name| name.display().to_string())
+                    .unwrap_or_default();
+                let cost = connection.cast::<INetworkConnectionCost>().and_then(|c| c.GetCost()).unwrap_or(0);
+                out.insert(guid_text(&id), NetInfo { network, cost });
+            }
+        }
+        Ok(out)
+    };
+    std::thread::spawn(move || {
+        // SAFETY: initialised and released on this thread, around the calls above.
+        let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let found = work().unwrap_or_default();
+        if started {
+            // SAFETY: matches the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        }
+        found
+    })
+    .join()
+    .unwrap_or_default()
+}
+
 pub(crate) fn list_interfaces() -> io::Result<Vec<Interface>> {
+    let nets = network_list();
+    let mut list = adapters()?;
+    for i in &mut list {
+        if let Some(n) = nets.get(&i.name.to_ascii_uppercase()) {
+            i.network = Some(n.network.clone()).filter(|n| !n.is_empty());
+            i.metered = crate::metered_reason(n.cost).map(str::to_string);
+        }
+    }
+    Ok(list)
+}
+
+fn adapters() -> io::Result<Vec<Interface>> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size: u32 = 16 * 1024;
     let mut buf: Vec<u64> = Vec::new();
@@ -156,6 +238,8 @@ pub(crate) fn list_interfaces() -> io::Result<Vec<Interface>> {
                 link_bps: if speed == u64::MAX { 0 } else { speed },
                 addrs,
                 dns,
+                network: None,
+                metered: None,
             });
             cur = a.Next;
         }

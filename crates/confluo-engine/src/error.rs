@@ -38,6 +38,8 @@ pub enum Error {
     NoRoute,
     #[error("the server kept failing: {0}")]
     GaveUp(String),
+    #[error("this network asks you to sign in first: a web page came back instead of the file")]
+    SignInNeeded,
     #[error("cancelled")]
     Cancelled,
 }

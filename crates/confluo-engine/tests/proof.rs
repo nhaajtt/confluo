@@ -87,3 +87,39 @@ async fn a_spare_takes_over_when_the_first_link_fails() {
     assert_file(&r, 8, size);
     assert!(b.stats().body_bytes.load(Ordering::Relaxed) > 0, "the spare was never used");
 }
+
+/// A network that wants a sign-in answers with its own page. That page is not the
+/// file: nothing is written, and the reason is plain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_page_is_never_saved_as_the_file() {
+    let portal = Server::local(Behavior {
+        size: 5000,
+        filename: Some("setup.zip".into()),
+        content_type: "text/html; charset=utf-8".into(),
+        ranges: false,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = run(spec(dir.path(), &[portal.url()])).await;
+    assert!(matches!(r.result, Err(Error::SignInNeeded)), "{:?}", r.result);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "something was written");
+
+    // 511 says the same thing in so many words.
+    let explicit =
+        Server::local(Behavior { fail_status: Some(511), fail_count: 100, ..Default::default() }).await;
+    let r = run(spec(dir.path(), &[explicit.url()])).await;
+    assert!(matches!(r.result, Err(Error::SignInNeeded)), "{:?}", r.result);
+
+    // A web page that is what was asked for downloads as before.
+    let page = Server::local(Behavior {
+        size: 5000,
+        seed: 12,
+        filename: Some("notes.html".into()),
+        content_type: "text/html".into(),
+        ..Default::default()
+    })
+    .await;
+    let r = run(spec(dir.path(), &[page.url()])).await;
+    assert_file(&r, 12, 5000);
+}

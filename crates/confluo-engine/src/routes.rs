@@ -32,9 +32,17 @@ pub enum Selection {
 #[derive(Debug, Default)]
 pub struct RouteBook {
     limiters: Mutex<HashMap<String, Arc<Limiter>>>,
+    /// Networks (by [`Interface::key`]) the user let in although they are metered.
+    allowed_metered: Mutex<Vec<String>>,
 }
 
 impl RouteBook {
+    /// Which metered networks automatic mode may use. Takes effect on the next
+    /// [`watch_routes`] update, which a change of selection triggers.
+    pub fn allow_metered(&self, keys: Vec<String>) {
+        *self.allowed_metered.lock().unwrap() = keys;
+    }
+
     pub fn limiter(&self, id: &str) -> Arc<Limiter> {
         self.limiters.lock().unwrap().entry(id.to_string()).or_default().clone()
     }
@@ -66,8 +74,14 @@ impl RouteBook {
                 .map(|i| self.route(i))
                 .collect(),
             Selection::Auto => {
-                let outward: Vec<&Interface> =
-                    interfaces.iter().filter(|i| i.usable() && i.has_gateway).collect();
+                // A network that costs money or has a data cap starts cut off; one click
+                // in the window lets it in, and that is remembered by the network's name.
+                let allowed = self.allowed_metered.lock().unwrap().clone();
+                let outward: Vec<&Interface> = interfaces
+                    .iter()
+                    .filter(|i| i.usable() && i.has_gateway)
+                    .filter(|i| i.metered.is_none() || allowed.contains(&i.key()))
+                    .collect();
                 let vpn = outward.iter().any(|i| i.medium == Medium::Tunnel);
                 if outward.len() < 2 || vpn {
                     return if interfaces.iter().any(Interface::usable) {
@@ -127,7 +141,27 @@ mod tests {
             link_bps: 0,
             addrs: vec!["10.0.0.2".parse().unwrap()],
             dns: Vec::new(),
+            network: None,
+            metered: None,
         }
+    }
+
+    #[test]
+    fn metered_networks_start_cut_off_and_stay_in_once_let_in() {
+        let book = RouteBook::default();
+        let eth = iface("eth", Medium::Ethernet, Some("10.0.0.1"));
+        let wifi = iface("wifi", Medium::Wifi, Some("192.168.1.1"));
+        let mut phone = iface("phone", Medium::Wifi, Some("172.20.10.1"));
+        phone.network = Some("Pocket hotspot".into());
+        phone.metered = Some("charged by the amount of data".into());
+        let ids = |r: Vec<Route>| r.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        let all = [eth, wifi, phone];
+        assert_eq!(ids(book.routes(&all, &Selection::Auto)), ["eth", "wifi"]);
+        book.allow_metered(vec!["Pocket hotspot".into()]);
+        assert_eq!(ids(book.routes(&all, &Selection::Auto)), ["eth", "wifi", "phone"]);
+        // An explicit choice is never second-guessed.
+        book.allow_metered(Vec::new());
+        assert_eq!(ids(book.routes(&all, &Selection::Only(vec!["phone".into()]))), ["phone"]);
     }
 
     #[test]

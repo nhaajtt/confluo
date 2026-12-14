@@ -79,6 +79,29 @@ pub(crate) fn repr_digest_sha256(v: &str) -> Option<String> {
     None
 }
 
+/// Extensions of files that are web pages themselves; a page is what they should be.
+const PAGE_EXTENSIONS: &[&str] =
+    &["html", "htm", "xhtml", "shtml", "php", "asp", "aspx", "jsp", "cgi", "cfm", "txt"];
+
+/// Whether the file named `name` is something other than a web page, so that a web
+/// page in its place is not the file.
+pub(crate) fn expects_a_file(name: Option<&str>) -> bool {
+    let ext = name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
+    ext.is_some_and(|e| !e.is_empty() && e.len() <= 8 && !PAGE_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// A network that wants a sign-in answers every request with its own page (or with 511,
+/// "network authentication required"). A web page where a file of another kind was
+/// asked for is taken as that; it is never written into the file.
+pub(crate) fn is_sign_in_page(resp: &Response<Incoming>, file_name: Option<&str>) -> bool {
+    if resp.status().as_u16() == 511 {
+        return true;
+    }
+    let html = http::header_str(resp, "content-type")
+        .is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    html && expects_a_file(file_name)
+}
+
 /// Sends the probing GET. Many file hosts answer HEAD differently from GET, so
 /// a ranged GET is used; hosts that reject ranges outright get a plain GET.
 async fn ask(
@@ -122,6 +145,9 @@ fn describe(requested: &Url, fetched: &Fetched, last: Option<u64>) -> Result<Pro
             out.size = Some(0);
             return Ok(out);
         }
+    }
+    if is_sign_in_page(resp, out.file_name.as_deref()) {
+        return Err(Error::SignInNeeded);
     }
     http::check_status(resp)?;
     if status == StatusCode::PARTIAL_CONTENT {

@@ -28,6 +28,7 @@ OPTIONS (get):
   -n, --name <file>       file name (default: what the server suggests)
   -i, --interface <name>  use this network interface; repeat for several
       --system            let the operating system choose the route
+      --allow-metered <network>  also use this metered network (automatic mode leaves them out)
       --emulate-links <r,r>  pretend to have networks of these speeds (e.g. 4m,1m); for testing
   -c, --connections <n>   most connections per network (default 32)
   -l, --limit <rate>      speed limit, e.g. 500k, 2m (bytes per second)
@@ -43,6 +44,7 @@ struct Args {
     dir: PathBuf,
     name: Option<String>,
     interfaces: Vec<String>,
+    allow_metered: Vec<String>,
     system: bool,
     /// Speeds of pretend networks, for testing the scheduler on one machine.
     emulate: Vec<u64>,
@@ -73,6 +75,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         dir: PathBuf::from("."),
         name: None,
         interfaces: Vec::new(),
+        allow_metered: Vec::new(),
         system: false,
         emulate: Vec::new(),
         connections: None,
@@ -89,6 +92,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-o" | "--dir" => a.dir = PathBuf::from(value("--dir")?),
             "-n" | "--name" => a.name = Some(value("--name")?),
             "-i" | "--interface" => a.interfaces.push(value("--interface")?),
+            "--allow-metered" => a.allow_metered.push(value("--allow-metered")?),
             "--system" => a.system = true,
             "--emulate-links" => {
                 for part in value("--emulate-links")?.split(',') {
@@ -156,12 +160,13 @@ fn interfaces() -> ExitCode {
         Ok(list) => {
             for i in list {
                 println!(
-                    "{:<3} {:<34} {:?}{}{}  {}",
+                    "{:<3} {:<34} {:?}{}{}{}  {}",
                     i.index,
                     i.label,
                     i.medium,
                     if i.up { " up" } else { " down" },
                     if i.has_gateway { " gateway" } else { "" },
+                    i.metered.as_ref().map_or_else(String::new, |why| format!(" metered ({why})")),
                     i.addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
                 );
             }
@@ -196,8 +201,15 @@ async fn get(args: Args) -> ExitCode {
             })
             .collect::<Vec<_>>(),
     );
-    let routes =
-        if args.emulate.is_empty() { watch_routes(Arc::new(RouteBook::default()), sel_rx) } else { emu_rx };
+    let routes = if args.emulate.is_empty() {
+        {
+            let book = RouteBook::default();
+            book.allow_metered(args.allow_metered.clone());
+            watch_routes(Arc::new(book), sel_rx)
+        }
+    } else {
+        emu_rx
+    };
     let (cmd_tx, cmd_rx) = watch::channel(Command::Run);
     tokio::spawn(async move {
         // Ctrl-C pauses: the partial file and its journal stay for the next run.

@@ -54,6 +54,8 @@ pub struct Settings {
     /// Bytes per second per network, by interface name; 0 or absent is unlimited.
     pub network_limits: HashMap<String, u64>,
     pub networks: Networks,
+    /// Metered networks (by name) the user let automatic mode use.
+    pub allow_metered: Vec<String>,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             speed_limit: 0,
             network_limits: HashMap::new(),
             networks: Networks::Auto,
+            allow_metered: Vec::new(),
         }
     }
 }
@@ -425,6 +428,7 @@ impl Manager {
             })
             .collect();
         let book = Arc::new(RouteBook::default());
+        book.allow_metered(saved.settings.allow_metered.clone());
         let limiter = Arc::new(Limiter::new(saved.settings.speed_limit));
         for (id, rate) in &saved.settings.network_limits {
             book.limiter(id).set_rate(*rate);
@@ -497,6 +501,7 @@ impl Manager {
             }
             st.settings = settings.clone();
         }
+        self.inner.book.allow_metered(settings.allow_metered.clone());
         let _ = self.inner.selection.send(Selection::from(&settings.networks));
         self.inner.save();
         let _ = self.inner.events.send(Event::Settings(Box::new(settings)));

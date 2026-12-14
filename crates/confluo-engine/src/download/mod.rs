@@ -113,6 +113,8 @@ struct Ctx {
     spare: Mutex<Vec<(Option<BindSpec>, Conn)>>,
     /// The authority behind a connection that is not a public one, once seen.
     read_by: Mutex<Option<String>>,
+    /// The file is not a web page, so a web page in its place is a sign-in page of a network.
+    guard_sign_in: bool,
 }
 
 /// Keeps the per-route and per-source connection counts right however a worker ends.
@@ -289,6 +291,13 @@ async fn fetch(
     };
     if let Some(who) = conn.as_ref().and_then(|c| c.read_by.clone()) {
         ctx.read_by.lock().unwrap().get_or_insert(who);
+    }
+    if resp.status().as_u16() == 511
+        || (ctx.guard_sign_in
+            && http::header_str(&resp, "content-type")
+                .is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html")))
+    {
+        return Err(Error::SignInNeeded);
     }
     http::check_status(&resp)?;
     let mut resp_end = UNKNOWN_END;
@@ -484,6 +493,8 @@ struct RouteRun {
     /// Until when the user's speed limit counts as what holds this route back.
     limited_until: Instant,
     error: Option<String>,
+    /// The network answers with a sign-in page: it is left out, with the reason shown.
+    blocked: bool,
 }
 
 /// Either the receiver's next change, or never (once the sender is gone).
@@ -700,6 +711,7 @@ pub async fn download(
         whole,
         spare: Mutex::new(spare),
         read_by: Mutex::new(None),
+        guard_sign_in: crate::probe::expects_a_file(Some(&paths.name)),
         cfg: cfg.clone(),
     });
 
@@ -784,6 +796,7 @@ pub async fn download(
                     next_spawn: now,
                     limited_until: now,
                     error: None,
+                    blocked: false,
                 });
             }
         }
@@ -812,6 +825,18 @@ pub async fn download(
                         run.error = Some(text);
                         if matches!(error, Error::Disk(_) | Error::FileChanged) {
                             break 'run Err(error);
+                        }
+                        if matches!(error, Error::SignInNeeded) {
+                            // That network is left out; the download goes on over the others.
+                            run.blocked = true;
+                            let note = format!("{} asks you to sign in first, so it is left out", run.shared.route.label);
+                            if !notes.contains(&note) {
+                                notes.push(note);
+                            }
+                            if runs.values().all(|r| r.blocked) {
+                                break 'run Err(error);
+                            }
+                            continue;
                         }
                         if error.maybe_expired() {
                             // A signed link ran out: ask the original link for a fresh one.
@@ -1009,7 +1034,7 @@ pub async fn download(
             run.tuner.tick(now, rate, run.meter.sample(), active, budget == 0 || limited);
             let target = run.tuner.target();
             run.shared.target.store(target, Ordering::Release);
-            if now < run.next_spawn {
+            if now < run.next_spawn || run.blocked {
                 continue;
             }
             // While a route is failing, one connection keeps testing it.

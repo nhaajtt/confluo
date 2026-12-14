@@ -54,6 +54,11 @@ pub struct Interface {
     pub addrs: Vec<IpAddr>,
     /// DNS servers configured for this interface (may be empty).
     pub dns: Vec<IpAddr>,
+    /// The name the system gives the network this adapter is on (a Wi-Fi name), if it says.
+    pub network: Option<String>,
+    /// Why the system treats this network as one that costs money or has a data cap
+    /// (`None` when it says nothing of the kind).
+    pub metered: Option<String>,
 }
 
 impl Interface {
@@ -76,6 +81,12 @@ impl Interface {
     /// True when the interface can carry traffic to somewhere else.
     pub fn usable(&self) -> bool {
         self.up && self.medium != Medium::Loopback && (self.v4().is_some() || self.v6().is_some())
+    }
+
+    /// What a choice about this network is remembered under: its name when the system
+    /// gives one (the same Wi-Fi on another adapter is the same network), else the adapter.
+    pub fn key(&self) -> String {
+        self.network.clone().unwrap_or_else(|| self.name.clone())
     }
 
     pub fn bind_spec(&self) -> BindSpec {
@@ -104,7 +115,37 @@ impl BindSpec {
 
 /// Lists every interface the OS knows about, including down and loopback ones.
 pub fn list_interfaces() -> io::Result<Vec<Interface>> {
-    sys::list_interfaces()
+    let mut list = sys::list_interfaces()?;
+    for i in &mut list {
+        // A mobile-data adapter is metered whatever else is known about it.
+        if i.metered.is_none() && i.medium == Medium::Cellular {
+            i.metered = Some("mobile data".into());
+        }
+    }
+    Ok(list)
+}
+
+/// The plain reason behind a Windows connection cost (`NLM_CONNECTION_COST` bits), or
+/// `None` for an unrestricted or unknown one.
+pub fn metered_reason(cost: u32) -> Option<&'static str> {
+    const FIXED: u32 = 2;
+    const VARIABLE: u32 = 4;
+    const OVER_LIMIT: u32 = 0x1_0000;
+    const ROAMING: u32 = 0x4_0000;
+    const NEAR_LIMIT: u32 = 0x8_0000;
+    if cost & ROAMING != 0 {
+        Some("roaming")
+    } else if cost & OVER_LIMIT != 0 {
+        Some("over its data limit")
+    } else if cost & NEAR_LIMIT != 0 {
+        Some("close to its data limit")
+    } else if cost & VARIABLE != 0 {
+        Some("charged by the amount of data")
+    } else if cost & FIXED != 0 {
+        Some("has a data allowance")
+    } else {
+        None
+    }
 }
 
 /// Lists interfaces that are up and have a routable address.
@@ -267,5 +308,57 @@ mod tests {
             assert_eq!(peer.ip(), IpAddr::V4(ip));
             assert_eq!(client.local_addr().unwrap().ip(), IpAddr::V4(ip));
         }
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn connection_costs_have_plain_reasons() {
+        assert_eq!(metered_reason(1), None, "unrestricted");
+        assert_eq!(metered_reason(0), None, "unknown");
+        assert_eq!(metered_reason(1 | 0x2_0000), None, "congested is not a cost");
+        assert_eq!(metered_reason(4), Some("charged by the amount of data"));
+        assert_eq!(metered_reason(2), Some("has a data allowance"));
+        assert_eq!(metered_reason(4 | 0x4_0000), Some("roaming"));
+        assert_eq!(metered_reason(2 | 0x1_0000), Some("over its data limit"));
+    }
+
+    #[test]
+    fn the_network_name_outranks_the_adapter() {
+        let mut i = Interface {
+            index: 1,
+            name: "{GUID}".into(),
+            label: "Wi-Fi".into(),
+            description: String::new(),
+            medium: Medium::Wifi,
+            up: true,
+            has_gateway: true,
+            gateways: Vec::new(),
+            link_bps: 0,
+            addrs: Vec::new(),
+            dns: Vec::new(),
+            network: None,
+            metered: None,
+        };
+        assert_eq!(i.key(), "{GUID}");
+        i.network = Some("Cafe".into());
+        assert_eq!(i.key(), "Cafe");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    /// The system's network list can be read without crashing and names the networks
+    /// that are up (a machine without any network up is not an error).
+    #[test]
+    fn the_network_list_manager_answers() {
+        let list = super::list_interfaces().unwrap();
+        for i in list.iter().filter(|i| i.up && i.has_gateway) {
+            println!("{} -> network {:?}, metered {:?}", i.label, i.network, i.metered);
+        }
+        assert!(list.iter().all(|i| i.network.as_deref() != Some("")));
     }
 }

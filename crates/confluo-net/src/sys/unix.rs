@@ -127,6 +127,8 @@ pub(crate) fn list_interfaces() -> io::Result<Vec<Interface>> {
                     link_bps: speed,
                     addrs: Vec::new(),
                     dns: dns.clone(),
+                    network: None,
+                    metered: None,
                     name,
                 }
             });
