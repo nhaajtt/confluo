@@ -12,3 +12,5 @@ film/frames/
 fuzz/target
 fuzz/corpus
 fuzz/artifacts
+!/crates/confluo-engine/tests/golden/**/*.confluo
+!/crates/confluo-engine/tests/golden/**/*.confluo-journal
