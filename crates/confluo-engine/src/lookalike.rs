@@ -159,6 +159,8 @@ const WELL_KNOWN: &[&str] = &[
 pub struct Lookalike {
     /// The name as people see it.
     pub shown: String,
+    /// The same name in plain letters and digits (`xn--...`), which cannot be mistaken for another.
+    pub plain: String,
     /// The well-known name it reads like.
     pub imitates: &'static str,
 }
@@ -166,8 +168,8 @@ pub struct Lookalike {
 impl Lookalike {
     pub fn sentence(&self) -> String {
         format!(
-            "The address {} is written with letters of other alphabets and reads like {}.",
-            self.shown, self.imitates
+            "The address {} is written with letters of other alphabets and reads like {}; spelled out it is {}.",
+            self.shown, self.imitates, self.plain
         )
     }
 }
@@ -349,8 +351,9 @@ pub fn check_host(host: &str) -> Option<Lookalike> {
     let labels: Vec<&str> = shown.split('.').collect();
     // The last label is the top-level domain.
     let upto = labels.len().saturating_sub(1).max(1);
-    labels[..upto]
-        .iter()
-        .find_map(|l| label_imitates(l))
-        .map(|imitates| Lookalike { shown: shown.clone(), imitates })
+    labels[..upto].iter().find_map(|l| label_imitates(l)).map(|imitates| Lookalike {
+        shown: shown.clone(),
+        plain: idna::domain_to_ascii(&host.to_lowercase()).unwrap_or_default(),
+        imitates,
+    })
 }

@@ -106,6 +106,11 @@ function File(props: { it: Item }) {
   // A file that is not what its name says asks before it is shown, once per click
   const [asking, setAsking] = createSignal(false);
   const contradicts = () => it().proof?.findings.some((f) => f.kind === "mismatch") ?? false;
+  let showButton!: HTMLButtonElement;
+  const leave = () => {
+    setAsking(false);
+    queueMicrotask(() => showButton.focus());
+  };
   const reveal = () => {
     setAsking(false);
     api.reveal(it().id).catch((e) => say(String(e), true));
@@ -140,7 +145,7 @@ function File(props: { it: Item }) {
             </button>
           }
         >
-          <button onClick={() => (contradicts() && !asking() ? setAsking(true) : reveal())}>Show in folder</button>
+          <button ref={showButton} onClick={() => (contradicts() && !asking() ? setAsking(true) : reveal())}>Show in folder</button>
         </Show>
       </div>
       <Show when={it().status === "completed" && it().proof?.findings.length}>
@@ -150,8 +155,11 @@ function File(props: { it: Item }) {
               <li data-kind={f.kind}>
                 {f.text}
                 <Show when={f.kind === "mismatch" && asking()}>
-                  {" "}
-                  <button onClick={reveal}>Show it anyway</button> <button onClick={() => setAsking(false)}>Leave it</button>
+                  <span class="ask" role="group" aria-label="Show this file anyway?">
+                    <span>Opening it could run it.</span>
+                    <button onClick={reveal}>Show it anyway</button>
+                    <button ref={(b) => queueMicrotask(() => b.focus())} onClick={leave}>Leave it</button>
+                  </span>
                 </Show>
               </li>
             )}

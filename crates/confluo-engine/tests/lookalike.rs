@@ -97,3 +97,13 @@ fn a_mixed_name_one_letter_away_is_spoken_about_but_a_plain_distance_is_not() {
     assert_eq!(check_host("paypals.com"), None);
     assert_eq!(check_host("güney.com"), None);
 }
+
+#[test]
+fn the_sentence_spells_the_address_out_so_it_can_be_told_apart() {
+    // Written in the other alphabet the address looks the same as the name it imitates, so the
+    // sentence also gives its plain form.
+    let found = check_host("p\u{0430}ypal.com").unwrap();
+    let said = found.sentence();
+    assert!(said.contains("spelled out it is xn--"), "{said}");
+    assert_eq!(found.plain, idna::domain_to_ascii("p\u{0430}ypal.com").unwrap());
+}

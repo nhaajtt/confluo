@@ -184,4 +184,7 @@ main { display: flex; flex-direction: column; min-height: 0; padding: 10px 0 0; 
 
 .proof { margin: 2px 0 0; padding: 0; list-style: none; color: var(--soft); max-width: 72ch; font-size: .92em; }
 .proof li { padding: 1px 0; user-select: text; text-wrap: pretty; }
-.proof li[data-kind="differs"], .proof li[data-kind="broken"] { color: var(--accent); }
+.proof li[data-kind="differs"], .proof li[data-kind="broken"], .proof li[data-kind="mismatch"] { color: var(--accent); }
+.proof .ask { display: flex; flex-wrap: wrap; gap: .2em 1.1em; align-items: baseline; margin-top: .25em; color: var(--soft); }
+.proof .ask button { font-weight: 600; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .22em; }
+.proof .ask button:hover { color: var(--accent); }
