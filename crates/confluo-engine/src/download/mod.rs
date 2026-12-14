@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -39,6 +39,8 @@ pub use types::*;
 /// Stand-in end offset while the size of a file is not known.
 const UNKNOWN_END: u64 = u64::MAX / 4;
 const SAMPLE_LEN: u64 = 4096;
+/// Failed requests in a row after which a link counts as down and a spare may take over.
+const SPARE_AFTER_FAILURES: u32 = 3;
 const ETAG_UNKNOWN: u8 = 0;
 const ETAG_TRUSTED: u8 = 1;
 const ETAG_IGNORED: u8 = 2;
@@ -52,6 +54,11 @@ struct Source {
     last_modified: Option<String>,
     active: AtomicUsize,
     dead: AtomicBool,
+    /// A link that only looks like the same file: used when the others fail, never
+    /// alongside them (see [`Sameness`]).
+    reserve: bool,
+    /// Requests in a row that failed on this link.
+    fail_streak: AtomicU32,
     /// Counts link refreshes, so a failure can tell whether it used the old link.
     generation: AtomicU64,
     /// Whether the ETag may be compared across ranges: `ETAG_UNKNOWN` until two
@@ -60,7 +67,7 @@ struct Source {
 }
 
 impl Source {
-    fn new(requested: Url, p: &Probe) -> Self {
+    fn new(requested: Url, p: &Probe, reserve: bool) -> Self {
         Self {
             requested,
             current: Mutex::new(p.url.clone()),
@@ -68,6 +75,8 @@ impl Source {
             last_modified: p.last_modified.clone(),
             active: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
+            reserve,
+            fail_streak: AtomicU32::new(0),
             generation: AtomicU64::new(0),
             etag_state: AtomicU8::new(if p.etag_checked { ETAG_TRUSTED } else { ETAG_UNKNOWN }),
         }
@@ -204,11 +213,36 @@ async fn worker(guard: ActiveGuard, mut first: Option<(Lease, Head)>) -> Exit {
         }
         drop(release);
         match result {
-            Ok(true) => {}
-            Ok(false) => conn = None,
-            Err(error) => return Exit::Failed { source, generation, error },
+            Ok(true) => ctx.sources[source].fail_streak.store(0, Ordering::Release),
+            Ok(false) => {
+                ctx.sources[source].fail_streak.store(0, Ordering::Release);
+                conn = None;
+            }
+            Err(error) => {
+                ctx.sources[source].fail_streak.fetch_add(1, Ordering::AcqRel);
+                return Exit::Failed { source, generation, error };
+            }
         }
     }
+}
+
+/// The link a new connection goes to: the least busy of those that are known to be the
+/// file and are working; a spare only when none of those is.
+fn pick_source(sources: &[Source]) -> usize {
+    let alive = |s: &Source| !s.dead.load(Ordering::Acquire);
+    let working = |s: &Source| alive(s) && s.fail_streak.load(Ordering::Acquire) < SPARE_AFTER_FAILURES;
+    let best = |pred: &dyn Fn(&Source) -> bool| {
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| pred(s))
+            .min_by_key(|(_, s)| s.active.load(Ordering::Acquire))
+            .map(|(i, _)| i)
+    };
+    best(&|s| working(s) && !s.reserve)
+        .or_else(|| best(&|s| working(s)))
+        .or_else(|| best(&alive))
+        .unwrap_or(0)
 }
 
 fn strong(v: Option<&str>) -> Option<&str> {
@@ -593,22 +627,29 @@ pub async fn download(
         notes.push("server does not support resuming; using one connection".into());
     }
 
-    // ---- Mirrors: only links that provably serve the same bytes are used. ----
+    // ---- Mirrors: only a link that provably serves the same bytes is mixed in. ----
     let first_bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
-    let mut sources = vec![Source::new(primary_url.clone(), &primary)];
+    let mut sources = vec![Source::new(primary_url.clone(), &primary, false)];
     if !whole {
         for url in spec.urls.iter().skip(1) {
+            let host = url.host_str().unwrap_or("");
             let checked = async {
                 let p = probe(first_bind.as_ref(), url, &opts).await?;
                 Ok::<_, Error>((same_content(first_bind.as_ref(), &primary, &p, &opts).await?, p))
             }
             .await;
             match checked {
-                Ok((true, p)) => sources.push(Source::new(url.clone(), &p)),
-                Ok((false, _)) => {
-                    notes.push(format!("mirror skipped (different file): {}", url.host_str().unwrap_or("")))
+                Ok((Sameness::Proven, p)) => sources.push(Source::new(url.clone(), &p, false)),
+                Ok((Sameness::Plausible, p)) => {
+                    notes.push(format!(
+                        "{host} is kept as a spare: nothing proves it serves the same file, so it is used only if the first link fails"
+                    ));
+                    sources.push(Source::new(url.clone(), &p, true));
                 }
-                Err(e) => notes.push(format!("mirror skipped ({e}): {}", url.host_str().unwrap_or(""))),
+                Ok((Sameness::Different, _)) => {
+                    notes.push(format!("mirror skipped (different file): {host}"));
+                }
+                Err(e) => notes.push(format!("mirror skipped ({e}): {host}")),
             }
         }
     }
@@ -674,6 +715,14 @@ pub async fn download(
     if !whole && fresh {
         journal::save(&paths.journal, &journal_of(RangeSet::new())).map_err(Error::Disk)?;
     }
+    // What the finished file must hash to, if anything says so. The digest is built
+    // while the download runs, from the front of the file as it becomes durable.
+    let expected = spec
+        .checksum
+        .clone()
+        .or_else(|| primary.sha256.clone().map(|hex| Checksum { algorithm: Algorithm::Sha256, hex }));
+    let mut hasher = expected.as_ref().filter(|_| !whole).map(|c| hash::Incremental::new(c.algorithm));
+    let mut hash_job: Option<tokio::task::JoinHandle<std::io::Result<hash::Incremental>>> = None;
 
     // ---- Supervise. ----
     let mut workers: JoinSet<Exit> = JoinSet::new();
@@ -958,13 +1007,7 @@ pub async fn download(
             let want = if run.failures > 0 { 1 } else { target };
             let mut active = active;
             while active < want && total_active < conns_total && budget > 0 {
-                let source = ctx
-                    .sources
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.dead.load(Ordering::Acquire))
-                    .min_by_key(|(_, s)| s.active.load(Ordering::Acquire))
-                    .map_or(0, |(i, _)| i);
+                let source = pick_source(&ctx.sources);
                 let guard = ActiveGuard::new(ctx.clone(), run.shared.clone(), source);
                 let handle = workers.spawn(worker(guard, None));
                 tasks.insert(handle.id(), (id.clone(), handle));
@@ -1001,6 +1044,24 @@ pub async fn download(
                 // scanner holding the file, say) is tried again next time, and the
                 // download goes on.
                 Ok(durable) => {
+                    // Hash whatever new stretch at the front of the file is safely on disk.
+                    if hash_job.as_ref().is_some_and(|j| j.is_finished())
+                        && let Some(job) = hash_job.take()
+                    {
+                        hasher = job.await.ok().and_then(|r| r.ok());
+                    }
+                    if let Some(mut h) = hasher.take() {
+                        let front = durable.front();
+                        if front > h.fed {
+                            let part = paths.part.clone();
+                            hash_job = Some(tokio::task::spawn_blocking(move || {
+                                h.advance(&part, front)?;
+                                Ok(h)
+                            }));
+                        } else {
+                            hasher = Some(h);
+                        }
+                    }
                     if let Err(e) = journal::save(&paths.journal, &journal_of(durable)) {
                         let note = format!("progress could not be saved for resuming: {e}");
                         if !notes.contains(&note) {
@@ -1126,23 +1187,48 @@ pub async fn download(
             let total = size.unwrap_or_else(|| ctx.final_size.load(Ordering::Acquire));
             writer.sync().await.map_err(Error::Disk)?;
             writer.close().await;
-            let expected = spec
-                .checksum
-                .clone()
-                .or_else(|| primary.sha256.clone().map(|hex| Checksum { algorithm: Algorithm::Sha256, hex }));
             if let Some(expected) = expected {
                 finish(Phase::Verifying, on_snapshot, total, Some(total));
                 let part = paths.part.clone();
                 let alg = expected.algorithm;
-                let actual = tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
-                    .await
-                    .map_err(|e| Error::Disk(std::io::Error::other(e)))?
-                    .map_err(Error::Disk)?;
+                let io = |e: tokio::task::JoinError| Error::Disk(std::io::Error::other(e));
+                // The front was hashed on the way; only the rest is read now.
+                let carried = match hash_job.take() {
+                    Some(job) => job.await.map_err(io)?.ok(),
+                    None => hasher.take(),
+                };
+                let incremental = carried.is_some();
+                let from_front = carried;
+                let part2 = part.clone();
+                let mut actual = tokio::task::spawn_blocking(move || match from_front {
+                    Some(mut h) => h.advance(&part2, total).map(|()| h.finish()),
+                    None => hash::file_digest(&part2, alg, |_| {}),
+                })
+                .await
+                .map_err(io)?
+                .or_else(|e| if incremental { Ok(String::new()) } else { Err(e) })
+                .map_err(Error::Disk)?;
+                if actual != expected.hex && incremental {
+                    // Bytes that were hashed may have been written over since: look again
+                    // from the start before calling a file wrong.
+                    actual = tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
+                        .await
+                        .map_err(io)?
+                        .map_err(Error::Disk)?;
+                }
                 if actual != expected.hex {
-                    // Nothing says which bytes are wrong, so nothing can be kept.
+                    // Nothing says which bytes are wrong, but the file is not thrown away: it
+                    // is kept under a name that cannot be opened by mistake, and the list
+                    // offers to fetch it again.
                     journal::remove(&paths.journal);
-                    let _ = std::fs::remove_file(&paths.part);
-                    return Err(Error::Integrity { expected: expected.hex, actual });
+                    let kept_name =
+                        name::unique(&spec.dir, &format!("{}.does-not-match", paths.name), Path::exists);
+                    let kept = spec.dir.join(kept_name);
+                    let kept = disk::replace_file(&paths.part, &kept).ok().map(|()| kept);
+                    if kept.is_none() {
+                        let _ = std::fs::remove_file(&paths.part);
+                    }
+                    return Err(Error::Integrity { expected: expected.hex, actual, kept });
                 }
             }
             // The name was free when the download started; make sure it still is.

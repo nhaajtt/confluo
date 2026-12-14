@@ -400,7 +400,14 @@ async fn checksum_catches_a_corrupted_byte() {
     s.checksum = Checksum::parse(&hex);
     let bad = run(s.clone()).await;
     assert!(matches!(bad.result, Err(Error::Integrity { .. })), "{:?}", bad.result);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "a corrupt file was left behind");
+    // The wrong file is not thrown away and not left under a name that opens: it is
+    // kept as `<name>.does-not-match`, and nothing of the download's machinery stays.
+    let Err(Error::Integrity { kept: Some(kept), .. }) = &bad.result else { panic!("{:?}", bad.result) };
+    assert!(kept.file_name().unwrap().to_string_lossy().ends_with(".does-not-match"), "{kept:?}");
+    assert_eq!(std::fs::metadata(kept).unwrap().len(), size);
+    let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    // Fetching again starts afresh and does not trip over the kept file.
     let good = run(s).await;
     assert_file(&good, 91, size);
 }
@@ -420,11 +427,21 @@ async fn server_advertised_checksum_is_verified() {
 async fn mirrors_share_the_work_and_wrong_mirrors_are_skipped() {
     let size = 8 * MIB;
     let cap = Some(MIB);
-    let a = Server::local(Behavior { size, seed: 101, rate_total: cap, ..Default::default() }).await;
+    let hex: String = Sha256::digest(content(101, size)).iter().map(|b| format!("{b:02x}")).collect();
+    // Both state the same digest of the whole file: that is what lets them be mixed.
+    let a = Server::local(Behavior {
+        size,
+        seed: 101,
+        rate_total: cap,
+        sha256_hex: Some(hex.clone()),
+        ..Default::default()
+    })
+    .await;
     let b = Server::local(Behavior {
         size,
         seed: 101,
         rate_total: cap,
+        sha256_hex: Some(hex),
         etag: Some("\"other\"".into()),
         ..Default::default()
     })

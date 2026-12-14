@@ -33,6 +33,14 @@ impl RangeSet {
         &self.spans
     }
 
+    /// How many bytes from offset 0 on are all present.
+    pub fn front(&self) -> u64 {
+        match self.spans().first() {
+            Some(&(0, end)) => end,
+            _ => 0,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }

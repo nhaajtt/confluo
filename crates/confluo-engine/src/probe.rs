@@ -42,28 +42,38 @@ pub(crate) fn strong_etag(v: Option<&str>) -> Option<String> {
     (!v.starts_with("W/") && v.len() >= 2).then(|| v.to_string())
 }
 
+/// The SHA-256 of the whole file as the server states it, from the two places that mean
+/// exactly that: `Repr-Digest` (RFC 9530, a digest of the representation, so the same
+/// in a 206 as in a 200) and `X-Checksum-Sha256` (what Artifactory and Nexus send).
+///
+/// Not trusted: the older `Digest` header, whose meaning on a partial answer is not
+/// settled, and `x-amz-meta-*` / `x-goog-meta-*`, which are free text anyone who owns
+/// the bucket puts there, including a digest of something else.
 fn advertised_sha256(resp: &Response<Incoming>) -> Option<String> {
-    use base64::Engine as _;
     let hex_ok = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    for name in ["x-checksum-sha256", "x-amz-meta-sha256", "x-goog-meta-sha256"] {
-        if let Some(v) = http::header_str(resp, name).map(str::trim).filter(|v| hex_ok(v)) {
-            return Some(v.to_ascii_lowercase());
-        }
+    if let Some(v) = http::header_str(resp, "repr-digest").and_then(repr_digest_sha256) {
+        return Some(v);
     }
-    // RFC 9530 `Repr-Digest: sha-256=:base64:` and the older `Digest: sha-256=base64`.
-    for name in ["repr-digest", "digest"] {
-        let Some(v) = http::header_str(resp, name) else { continue };
-        for item in v.split(',') {
-            let Some((alg, val)) = item.trim().split_once('=') else { continue };
-            if !alg.trim().eq_ignore_ascii_case("sha-256") {
-                continue;
-            }
-            let raw = val.trim().trim_matches(':');
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw)
-                && bytes.len() == 32
-            {
-                return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
-            }
+    http::header_str(resp, "x-checksum-sha256")
+        .map(str::trim)
+        .filter(|v| hex_ok(v))
+        .map(str::to_ascii_lowercase)
+}
+
+/// `sha-256=:base64:` among the items of a `Repr-Digest` value, as lowercase hex.
+pub(crate) fn repr_digest_sha256(v: &str) -> Option<String> {
+    use base64::Engine as _;
+    for item in v.split(',') {
+        let Some((alg, val)) = item.trim().split_once('=') else { continue };
+        if !alg.trim().eq_ignore_ascii_case("sha-256") {
+            continue;
+        }
+        // The value is a structured-field byte sequence: base64 between colons.
+        let Some(raw) = val.trim().strip_prefix(':').and_then(|r| r.strip_suffix(':')) else { continue };
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw)
+            && bytes.len() == 32
+        {
+            return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
         }
     }
     None
@@ -182,4 +192,22 @@ pub async fn probe_stream(
         _ => None,
     };
     Ok((out, head))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_well_formed_repr_digest_counts() {
+        // sha-256 of the empty string.
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let b64 = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert_eq!(repr_digest_sha256(&format!("sha-256=:{b64}:")).as_deref(), Some(hex));
+        assert_eq!(repr_digest_sha256(&format!("md5=:AAAA:, sha-256=:{b64}:")).as_deref(), Some(hex));
+        // The old `Digest` spelling, with no colons, is not RFC 9530.
+        assert_eq!(repr_digest_sha256(&format!("sha-256={b64}")), None);
+        assert_eq!(repr_digest_sha256("sha-256=:AAAA:"), None);
+        assert_eq!(repr_digest_sha256(""), None);
+    }
 }

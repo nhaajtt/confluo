@@ -31,19 +31,31 @@ pub(super) async fn fetch_bytes(
     Ok(bytes.to_vec())
 }
 
-/// Checks that `mirror` serves the same bytes as `primary` at three places.
+/// What is known about whether a second link serves the same bytes as the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sameness {
+    /// Both state the same SHA-256 of the whole file.
+    Proven,
+    /// Same size, ranges work and three small samples agree. Nothing more: a different
+    /// file can agree in three 4 KiB places, so such a link may replace the first when
+    /// that one fails, but is never mixed in with it.
+    Plausible,
+    Different,
+}
+
+/// Compares `mirror` with `primary`.
 pub(super) async fn same_content(
     bind: Option<&BindSpec>,
     primary: &Probe,
     mirror: &Probe,
     opts: &RequestOptions,
-) -> Result<bool> {
-    let Some(size) = primary.size else { return Ok(false) };
+) -> Result<Sameness> {
+    let Some(size) = primary.size else { return Ok(Sameness::Different) };
     if mirror.size != Some(size) || !mirror.ranges {
-        return Ok(false);
+        return Ok(Sameness::Different);
     }
     if let (Some(a), Some(b)) = (&primary.sha256, &mirror.sha256) {
-        return Ok(a == b);
+        return Ok(if a == b { Sameness::Proven } else { Sameness::Different });
     }
     let len = SAMPLE_LEN.min(size);
     for start in [0, (size - len) / 2, size - len] {
@@ -52,10 +64,10 @@ pub(super) async fn same_content(
             fetch_bytes(bind, &mirror.url, opts, start, len)
         );
         if a? != b? {
-            return Ok(false);
+            return Ok(Sameness::Different);
         }
     }
-    Ok(true)
+    Ok(Sameness::Plausible)
 }
 
 /// Whether the server's validators show that a journal's bytes belong to the file it serves now.

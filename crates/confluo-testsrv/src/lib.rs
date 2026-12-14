@@ -64,9 +64,13 @@ pub struct Behavior {
     /// Answer with this status instead of serving, for the next `fail_count` requests.
     pub fail_status: Option<u16>,
     pub fail_count: u32,
-    /// Value of the `Digest`-style header `Repr-Digest`/`Content-MD5` is not sent; this
-    /// advertises a SHA-256 hex digest in `X-Checksum-Sha256` when set.
+    /// Advertises this SHA-256 (hex) of the whole file in `X-Checksum-Sha256` and in
+    /// `Repr-Digest`, in every answer, partial ones included.
     pub sha256_hex: Option<String>,
+    /// Any other headers to send with the file, as they are.
+    pub extra_headers: Vec<(String, String)>,
+    /// Content type of the file answer.
+    pub content_type: String,
 }
 
 impl Default for Behavior {
@@ -94,6 +98,8 @@ impl Default for Behavior {
             fail_status: None,
             fail_count: 0,
             sha256_hex: None,
+            extra_headers: Vec::new(),
+            content_type: "application/octet-stream".into(),
         }
     }
 }
@@ -300,6 +306,26 @@ fn empty(status: StatusCode) -> Response<ChanBody> {
     r
 }
 
+/// `sha-256=:<base64>:` for a hex digest (RFC 9530).
+fn repr_digest(hex: &str) -> Option<String> {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect::<Option<_>>()?;
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    Some(format!("sha-256=:{out}:"))
+}
+
 fn parse_range(v: &str, size: u64) -> Option<(u64, u64)> {
     let spec = v.strip_prefix("bytes=")?;
     let (a, b) = spec.split_once('-')?;
@@ -469,12 +495,24 @@ async fn handle(
     if let Some(v) = b.sha256_hex.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
         h.insert("x-checksum-sha256", v);
     }
+    if let Some(v) =
+        b.sha256_hex.as_deref().and_then(repr_digest).and_then(|v| HeaderValue::from_str(&v).ok())
+    {
+        h.insert("repr-digest", v);
+    }
+    for (k, v) in &b.extra_headers {
+        if let (Ok(k), Ok(v)) = (header::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            h.insert(k, v);
+        }
+    }
     if let Some(name) = &b.filename
         && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
     {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    if let Ok(v) = HeaderValue::from_str(&b.content_type) {
+        h.insert(header::CONTENT_TYPE, v);
+    }
 
     if req.method() == Method::HEAD || len == 0 {
         return Ok(resp);

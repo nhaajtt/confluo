@@ -27,8 +27,13 @@ pub enum Error {
     Disk(io::Error),
     #[error("not enough free space: need {need} bytes, {free} available")]
     DiskFull { need: u64, free: u64 },
-    #[error("checksum mismatch: expected {expected}, got {actual}")]
-    Integrity { expected: String, actual: String },
+    #[error("the file does not match its checksum: expected {expected}, got {actual}")]
+    Integrity {
+        expected: String,
+        actual: String,
+        /// Where the file that did not match was kept, under a name that says so.
+        kept: Option<std::path::PathBuf>,
+    },
     #[error("no usable network interface")]
     NoRoute,
     #[error("the server kept failing: {0}")]
