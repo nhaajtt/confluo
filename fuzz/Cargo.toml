@@ -98,3 +98,24 @@ path = "fuzz_targets/store_answers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sigstore_bundles"
+path = "fuzz_targets/sigstore_bundles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "minisign_texts"
+path = "fuzz_targets/minisign_texts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signer_names"
+path = "fuzz_targets/signer_names.rs"
+test = false
+doc = false
+bench = false

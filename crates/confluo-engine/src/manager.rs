@@ -63,6 +63,15 @@ pub struct Settings {
     pub proof_lookups: bool,
     /// Refuse every connection that does not use a post-quantum key exchange.
     pub post_quantum_only: bool,
+    /// Minisign public keys pinned for sites: a signature file beside a download from that
+    /// host is checked with the key.
+    pub minisign_pins: Vec<MinisignPin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinisignPin {
+    pub host: String,
+    pub key: String,
 }
 
 impl Default for Settings {
@@ -78,6 +87,7 @@ impl Default for Settings {
             proxy: ProxySettings::default(),
             proof_lookups: true,
             post_quantum_only: false,
+            minisign_pins: Vec::new(),
         }
     }
 }
@@ -117,6 +127,8 @@ pub struct NewDownload {
     pub file_name: Option<String>,
     pub headers: Vec<(String, String)>,
     pub checksum: Option<String>,
+    /// A minisign public key to check a signature file beside the download with.
+    pub minisign_key: Option<String>,
     /// Add it paused instead of starting when a slot is free.
     pub paused: bool,
 }
@@ -178,6 +190,8 @@ struct Record {
     sealed_headers: Option<String>,
     #[serde(default)]
     checksum: Option<String>,
+    #[serde(default)]
+    minisign_key: Option<String>,
     status: Status,
     #[serde(default)]
     error: Option<String>,
@@ -607,6 +621,26 @@ impl Manager {
         }
         let memory = self.inner.proxy_password.lock().unwrap().clone();
         *self.inner.proxies.lock().unwrap() = Arc::new(build_proxies(&settings.proxy, memory.as_deref()));
+        // Pinned signature keys: a host and a valid minisign key each, no repeats, a sane number.
+        settings.minisign_pins = settings
+            .minisign_pins
+            .into_iter()
+            .map(|p| MinisignPin { host: p.host.trim().to_ascii_lowercase(), key: p.key.trim().to_string() })
+            .filter(|p| {
+                !p.host.is_empty()
+                    && p.host.len() <= 253
+                    && !p.host.contains(['/', ':', ' ', '@'])
+                    && crate::proof::minisign::key_is_valid(&p.key)
+            })
+            .fold(Vec::new(), |mut v: Vec<MinisignPin>, p| {
+                if !v.iter().any(|q| q.host == p.host) {
+                    v.push(p);
+                }
+                v
+            })
+            .into_iter()
+            .take(64)
+            .collect();
         settings.max_concurrent = settings.max_concurrent.clamp(1, 16);
         settings.connections_per_network = settings.connections_per_network.clamp(1, 64);
         self.inner.limiter.set_rate(settings.speed_limit);
@@ -650,6 +684,12 @@ impl Manager {
         {
             return Err("the checksum is not a valid sha256, sha1 or md5 value".into());
         }
+        if let Some(k) = &new.minisign_key
+            && !k.trim().is_empty()
+            && !crate::proof::minisign::key_is_valid(k)
+        {
+            return Err("the signature key is not a minisign public key".into());
+        }
         let (public, secret_headers): (Vec<_>, Vec<_>) =
             new.headers.into_iter().partition(|(k, _)| !is_secret(k));
         let sealed_headers = (!secret_headers.is_empty())
@@ -679,6 +719,7 @@ impl Manager {
                 headers: public,
                 sealed_headers,
                 checksum: new.checksum.filter(|c| !c.trim().is_empty()),
+                minisign_key: new.minisign_key.filter(|k| !k.trim().is_empty()).map(|k| k.trim().to_string()),
                 status: if new.paused { Status::Paused } else { Status::Queued },
                 error: None,
                 path: None,
@@ -897,6 +938,8 @@ impl Inner {
                 }
                 let conns = st.settings.connections_per_network;
                 let (lookups, post_quantum_only) = (st.settings.proof_lookups, st.settings.post_quantum_only);
+                let pins: Vec<(String, String)> =
+                    st.settings.minisign_pins.iter().map(|p| (p.host.clone(), p.key.clone())).collect();
                 let Some(item) = st.items.iter_mut().find(|i| i.rec.status == Status::Queued) else { return };
                 let urls: Vec<Url> = item.urls.iter().filter_map(|u| Url::parse(u).ok()).collect();
                 let mut headers = item.rec.headers.clone();
@@ -907,6 +950,7 @@ impl Inner {
                     file_name: item.rec.file_name.clone(),
                     headers,
                     checksum: item.rec.checksum.as_deref().and_then(Checksum::parse),
+                    minisign_key: item.rec.minisign_key.clone(),
                 };
                 let cfg = Config {
                     conns_max: conns.max(1),
@@ -915,6 +959,7 @@ impl Inner {
                     proxy: Some(self.proxies.lock().unwrap().clone()),
                     lookups,
                     post_quantum_only,
+                    minisign_pins: pins,
                     ..Config::default()
                 };
                 let (tx, rx) = watch::channel(Command::Run);

@@ -24,6 +24,7 @@ fn spec(dir: &Path, url: &str) -> Spec {
         file_name: None,
         headers: Vec::new(),
         checksum: None,
+        minisign_key: None,
     }
 }
 

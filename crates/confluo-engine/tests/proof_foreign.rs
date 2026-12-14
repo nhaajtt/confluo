@@ -1,7 +1,9 @@
 //! What servers send as proof is hostile: lists, Metalink documents and store answers
 //! are fed garbage and near-valid text, and must never panic or promise more than they hold.
 
-use confluo_engine::fuzz_proof::{checksum_lists, metalink_docs, store_answers};
+use confluo_engine::fuzz_proof::{
+    checksum_lists, metalink_docs, minisign_texts, signer_names, sigstore_bundles, store_answers,
+};
 use proptest::prelude::*;
 
 proptest! {
@@ -38,5 +40,33 @@ proptest! {
     fn store_answers_with_json_shapes(s in "[ -~]{0,40}") {
         store_answers(format!(r#"{{"assets":[{{"name":"a.zip","digest":"{s}"}}],"urls":[{{"filename":"{s}","digests":{{"sha256":"{s}"}}}}],"dist":{{"tarball":"{s}","shasum":"{s}","integrity":"{s}"}}}}"#).as_bytes());
         store_answers(format!(r#"[{{"type":"file","path":"{s}","lfs":{{"oid":"{s}"}}}}]"#).as_bytes());
+    }
+
+    #[test]
+    fn bundles_survive_anything(data in proptest::collection::vec(any::<u8>(), 0..3000)) {
+        sigstore_bundles(&data);
+    }
+
+    #[test]
+    fn bundles_with_json_shapes(s in "[ -~]{0,40}") {
+        sigstore_bundles(format!(r#"{{"mediaType":"{s}","verificationMaterial":{{"certificate":{{"rawBytes":"{s}"}}}},"dsseEnvelope":{{"payload":"{s}","payloadType":"{s}","signatures":[]}}}}"#).as_bytes());
+        sigstore_bundles(format!(r#"{{"attestations":[{{"bundle":{{"x":"{s}"}},"bundle_url":"https://{s}.blob.core.windows.net/a"}},{{"bundle_url":"{s}"}}]}}"#).as_bytes());
+    }
+
+    #[test]
+    fn signatures_and_keys_survive_anything(data in proptest::collection::vec(any::<u8>(), 0..800)) {
+        minisign_texts(&data);
+    }
+
+    #[test]
+    fn signatures_with_the_right_shape(a in "[A-Za-z0-9+/=]{0,120}", b in "[A-Za-z0-9+/=]{0,100}", k in "[A-Za-z0-9+/=]{0,60}") {
+        minisign_texts(format!("untrusted comment: x\n{a}\ntrusted comment: y\n{b}").as_bytes());
+        minisign_texts(format!("{k}").as_bytes());
+        minisign_texts(format!("untrusted comment: key\n{k}").as_bytes());
+    }
+
+    #[test]
+    fn signer_names_are_cleaned(data in proptest::collection::vec(any::<u8>(), 0..600)) {
+        signer_names(&data);
     }
 }

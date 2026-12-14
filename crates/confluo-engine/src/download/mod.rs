@@ -656,6 +656,8 @@ pub async fn download(
     };
     notes.clear();
     // Lookups for published hashes run beside the download and never hold it up.
+    let key =
+        crate::proof::signed::resolve_key(spec.minisign_key.as_deref(), &cfg.minisign_pins, &primary_url);
     let lookup = cfg.lookups.then(|| {
         let names: Vec<String> = [name::from_url(&primary_url), primary.file_name.clone()]
             .into_iter()
@@ -672,8 +674,9 @@ pub async fn download(
             .map(|(b, _)| b.clone())
             .unwrap_or_else(|| routes_rx.borrow().first().and_then(|r| r.bind.clone()));
         let store = cfg.store_plan.clone();
+        let minisig = key.is_some();
         tokio::spawn(async move {
-            let wants = crate::proof::lookup::Wants::default();
+            let wants = crate::proof::lookup::Wants { bundle: true, minisig };
             tokio::time::timeout(
                 Duration::from_secs(25),
                 crate::proof::lookup::discover(&link, &names, header.as_deref(), bind, &base, &wants, store),
@@ -1434,6 +1437,10 @@ pub async fn download(
                 return Err(not_the_file(&spec, &paths, hex, got));
             }
             let file_sha256 = actual.filter(|_| hash_alg == Some(Algorithm::Sha256));
+            let beside_bundle = found.bundle.take();
+            let beside_minisig = found.minisig.take();
+            let sha_for_signers = file_sha256.clone();
+            let bind_for_signers = routes_rx.borrow().first().and_then(|r| r.bind.clone());
             let (senders, senders_known) = ctx.provenance.lock().unwrap().senders();
             let proof = settle(
                 &spec,
@@ -1454,6 +1461,21 @@ pub async fn download(
                 .await
                 .map_err(|e| Error::Disk(std::io::Error::other(e)))?
                 .map_err(Error::Disk)?;
+            // Who made it: asked of the finished file under its final name, away from the async threads.
+            let signed = signers(
+                &cfg,
+                &primary_url,
+                &dest,
+                sha_for_signers,
+                beside_bundle,
+                beside_minisig,
+                key,
+                &ctx.opts,
+                bind_for_signers,
+            )
+            .await;
+            let mut proof = proof;
+            crate::proof::signed::merge(&mut proof, signed);
             disk::mark_from_internet(&dest, &primary.url);
             journal::remove(&paths.journal);
             Ok(Outcome::Completed { path: dest, size: total, proof })
@@ -1605,6 +1627,55 @@ async fn store_disagrees(
         // The store cannot be asked now: the first answer stands.
         None => Some((said.hex, got)),
     }
+}
+
+/// Who made the finished file: what Windows says about its signature, what a Sigstore
+/// attestation or a minisign signature shows. Bounded in time; never fails the download.
+#[allow(clippy::too_many_arguments)]
+async fn signers(
+    cfg: &Config,
+    link: &Url,
+    dest: &Path,
+    sha256: Option<String>,
+    beside_bundle: Option<Vec<u8>>,
+    beside_minisig: Option<Vec<u8>>,
+    key: Option<(String, crate::proof::signed::KeyFrom)>,
+    opts: &RequestOptions,
+    bind: Option<BindSpec>,
+) -> Vec<crate::proof::Finding> {
+    use crate::proof::signed::{self, Attest};
+    let attest = match (crate::proof::sigstore::repo_of(link), sha256.as_deref(), cfg.lookups) {
+        (Some(repo), Some(hash), true) => tokio::time::timeout(
+            Duration::from_secs(14),
+            crate::proof::lookup::attestations(
+                &repo,
+                hash,
+                cfg.attestations_api.as_ref(),
+                bind.as_ref(),
+                opts,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Attest::Problem("GitHub did not answer in time".into())),
+        _ => Attest::NotAsked,
+    };
+    let (path, link, lookups) = (dest.to_path_buf(), link.clone(), cfg.lookups);
+    tokio::task::spawn_blocking(move || {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        signed::findings(&signed::Inputs {
+            path: &path,
+            name: &name,
+            link: &link,
+            sha256: sha256.as_deref(),
+            beside_bundle: beside_bundle.as_deref(),
+            beside_minisig: beside_minisig.as_deref(),
+            key: key.as_ref().map(|(k, f)| (k.as_str(), f.clone())),
+            lookups,
+            attest,
+        })
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Compares the finished file with every hash that was found, and words the result.

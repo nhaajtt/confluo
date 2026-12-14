@@ -4,10 +4,14 @@
 //! publisher, and the words keep those two apart. A check that could not run is said so
 //! and is never shown as passed.
 
+pub mod authenticode;
 pub mod lists;
 pub mod lookup;
 pub mod metalink;
+pub mod minisign;
 pub mod repair;
+pub mod signed;
+pub mod sigstore;
 pub mod stores;
 pub mod travel;
 
@@ -31,8 +35,10 @@ pub enum Kind {
     Differs,
     /// Pieces that arrived wrong were fetched again.
     Repaired,
-    /// A signature or attestation was checked.
+    /// A signature or attestation was checked and holds.
     Signed,
+    /// A signature is there and does not hold (the bytes were changed after signing).
+    Broken,
     /// A check that could not run.
     NotChecked,
     /// Nothing exists to check it against.

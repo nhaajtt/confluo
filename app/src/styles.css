@@ -184,4 +184,4 @@ main { display: flex; flex-direction: column; min-height: 0; padding: 10px 0 0; 
 
 .proof { margin: 2px 0 0; padding: 0; list-style: none; color: var(--soft); max-width: 72ch; font-size: .92em; }
 .proof li { padding: 1px 0; user-select: text; text-wrap: pretty; }
-.proof li[data-kind="differs"] { color: var(--accent); }
+.proof li[data-kind="differs"], .proof li[data-kind="broken"] { color: var(--accent); }

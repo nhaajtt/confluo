@@ -43,6 +43,7 @@ fn spec(dir: &Path, urls: &[String]) -> Spec {
         file_name: None,
         headers: Vec::new(),
         checksum: None,
+        minisign_key: None,
     }
 }
 

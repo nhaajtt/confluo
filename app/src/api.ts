@@ -74,6 +74,7 @@ export interface Settings {
   proxy: ProxySettings;
   proof_lookups: boolean;
   post_quantum_only: boolean;
+  minisign_pins: { host: string; key: string }[];
 }
 
 export interface ProxySettings {
@@ -88,6 +89,7 @@ export interface NewDownload {
   file_name?: string;
   headers?: [string, string][];
   checksum?: string;
+  minisign_key?: string;
   paused?: boolean;
 }
 

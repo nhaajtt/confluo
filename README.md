@@ -236,6 +236,68 @@ Under a finished file Confluo says what was shown about it, by whom, and no more
   kept across a pause. Where an earlier version left no tally, the sentence says that for the part
   fetched before the pause it is not known.
 
+### Who made it
+
+A signature says who made a file, never whether the program is harmless. The sentence says exactly
+what was shown and by whom. A file without a signature is normal and gets no warning.
+
+- "Signed by <name>, as Windows checked it." - a Windows program or installer (`.exe`, `.dll`,
+  `.msi`, `.msix`, `.appx`, `.cab`, `.sys`, `.ps1` and a few more) carries an Authenticode signature
+  that Windows' own check (`WinVerifyTrust`, the PC's trust store) accepts, revocation included. The
+  name is the one the certificate states (its organisation, else its common name), with control and
+  direction characters removed. Windows runs with no window, on its own thread, for at most 25
+  seconds, on the finished file only; the file is never run. With "Look for published hashes and
+  signatures" on, Windows may ask the certificate authority whether the certificate was revoked
+  (through its own network settings, which are not Confluo's proxy); with it off, Windows may use
+  only what its own cache already holds.
+- "It carries a signature ..., but its signature does not match the file: the bytes were changed
+  after it was signed, or the file is damaged." - a plain warning. So is a certificate that was
+  revoked.
+- "Not checked: it carries a signature ..., but <reason>" - the signer cannot be checked now: the
+  revocation server cannot be reached, the certificate has expired and nothing time-stamps the
+  signature, the certificate does not lead to a publisher Windows trusts. Never shown as passed.
+- "Built by the repository <owner/name> on GitHub, as its Sigstore attestation shows." - for a link
+  to a GitHub release of `owner/name`, GitHub lists a build attestation for the file's SHA-256, or a
+  `<file>.sigstore.json` lies beside it, and it checks out.
+- "Published as a release of the repository <owner/name> on GitHub, as GitHub's own signed release
+  record shows." - the same, when the record is GitHub's own release attestation (signed by
+  `dotcom.releases.github.com`, naming `pkg:github/<owner>/<name>@<tag>`). It says where the file
+  was published, not how it was built.
+- "Signed with the key you entered." (or "... the key you pinned for <site>") - a `<file>.minisig`
+  beside the file, checked with a minisign public key you gave for this download
+  (`--minisign-key`, or the key field of the download) or pinned for that site in Setup. No key, no
+  check: a signature that a stranger put next to a file says nothing about who should have made it.
+  Signatures over the BLAKE2b hash of the file and the post-quantum SLH-DSA ones of minisign 2 are
+  read; the old format that signs the whole file in memory is "not checked". The trusted comment in a
+  signature is never shown.
+
+What is accepted as an identity for Sigstore, and nothing else: the bundle's signing certificate was
+issued to a GitHub Actions run (issuer `https://token.actions.githubusercontent.com`) whose source
+repository is the one the link names (`https://github.com/<owner>/<name>`, compared without regard
+to case), by a workflow under `.github/workflows/`; the certificate chains to the Sigstore public
+root that this program carries, its transparency-log entry checks, and the bundle was made for
+exactly the bytes of this file (their SHA-256). A valid bundle for another file ("the bundle is for
+other bytes", a plain warning), another repository or a person's identity, an unknown issuer or a
+bundle that cannot be checked is never shown as a proof for this file; it is worded as "Not checked"
+with the reason. A bundle beside a file from any other link is only ever "Not checked", because
+nothing in that link says who should have signed it. Any workflow of the named repository counts;
+the link does not name one. Attestations of private repositories use GitHub's own root, which this
+version does not carry.
+
+Two Sigstore roots are part of the program, copied on 2026-12-14 from the trusted roots their
+operators publish through TUF (the Sigstore public-good instance, `tuf-repo-cdn.sigstore.dev`, and
+GitHub's own instance, `tuf-repo.github.com`; each file's SHA-256 equals the one listed in the
+operator's signed targets metadata that day), and the SHA-256 of each is checked before every use;
+nothing is fetched at run time. Bundles of the public-good instance need the transparency-log entry
+and the certificate time-stamp; GitHub's instance keeps no public log, so a bundle of it is accepted
+only with its certificate chain to GitHub's root and a time-stamp that GitHub's time-stamping
+authority signed and that checks. It is
+renewed with a new version of Confluo (the file is `crates/confluo-engine/assets/sigstore-trusted-root.json`,
+its hash is in `proof/sigstore.rs`). When Sigstore changes its keys after a version was made, a
+newer bundle does not check against the old root: it is then "Not checked: ... did not check against
+the Sigstore root this version carries (from 2026-12-14); a newer Confluo may carry newer keys" and
+never passed.
+
 ### What Confluo asks besides your link
 
 Only while a file is downloading, and only when "Look for published hashes and signatures" is on
@@ -245,13 +307,20 @@ Only while a file is downloading, and only when "Look for published hashes and s
   Metalink named by the `Link` header of the answer;
 - once per folder, not per file: a list is kept for ten minutes (at most 64 entries and 8 MiB), and a
   companion file that three files in a row of one folder did not have is not asked for again there;
+- `<link>.sigstore.json` beside the file, and `<link>.minisig` when you gave a minisign key (with the
+  same per-folder memory);
+- for a link to a GitHub release, after the download, GitHub's list of attestations for the file's
+  SHA-256 (`api.github.com/repos/<owner>/<name>/attestations/sha256:<hash>`: the hash and the
+  repository the link names, nothing else), and the one to three bundles that answer names, which
+  GitHub keeps on its storage (`*.blob.core.windows.net`, https only; the address carries GitHub's own
+  signature, and any other host named there is ignored);
 - for links to GitHub releases, Hugging Face, PyPI or npm, that store's own API (one answer covers
   every asset of a release):
   `api.github.com`, `huggingface.co`, `pypi.org`, `registry.npmjs.org`.
 
 These requests carry no cookie, login, header or query of your link, are never followed to another
 host, use your proxy, your metered-network choices and the "only post-quantum" setting, accept
-documents of at most 512 KiB (4 MiB for a Metalink, 2 MiB for a store) and give up after a few
+documents of at most 512 KiB (4 MiB for a Metalink, 2 MiB for a store, 256 KiB for a signature or bundle, 1 MiB for an attestation list) and give up after a few
 seconds, and never hold the download up: the download finishes without them if they are slow.
 Everything a server sends back is treated as hostile: a hash is taken only from a line naming
 exactly the downloaded file, a Metalink is read without any entity or DTD and its mirror

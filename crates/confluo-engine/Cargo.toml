@@ -28,6 +28,11 @@ confluo-net = { version = "0.3.0", path = "../confluo-net" }
 rustls-platform-verifier = "0.7.1"
 x509-parser = "0.18.1"
 roxmltree = "0.21.3"
+sigstore-verify = { version = "0.18.0", default-features = false, features = ["aws-lc-rs"] }
+sigstore-trust-root = { version = "0.18.0", default-features = false }
+sigstore-types = "0.18.0"
+minisign-verify = "0.3.2"
+snap = "1.1.1"
 
 [dev-dependencies]
 proptest = "1.12.0"
@@ -38,7 +43,7 @@ confluo-net = { path = "../confluo-net" }
 confluo-testsrv = { path = "../confluo-testsrv" }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_IO", "Win32_System_Ioctl", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_IO", "Win32_System_Ioctl", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_Security_WinTrust", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

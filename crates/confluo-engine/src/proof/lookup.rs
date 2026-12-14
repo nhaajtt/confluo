@@ -557,3 +557,67 @@ pub async fn ask_store(
 pub fn forget_store(plan: &Plan) {
     memory::forget(plan.api.as_str());
 }
+
+/// Looks for GitHub's attestations of a file by its SHA-256. The answer names, for each, an
+/// address on GitHub's own storage (or carries the bundle); only that storage is asked, a
+/// few times at most. No login, cookie or query of the user's link is sent; the question
+/// carries the file's hash and the repository the link names, nothing else.
+pub async fn attestations(
+    repo: &super::sigstore::Repo,
+    sha256: &str,
+    api: Option<&Url>,
+    bind: Option<&BindSpec>,
+    base: &RequestOptions,
+) -> super::signed::Attest {
+    use super::signed::Attest;
+    use super::sigstore::{self, Listed};
+    let opts = options_for(base);
+    let url = match api {
+        Some(u) => u.clone(),
+        None => match sigstore::attestations_url(repo, sha256) {
+            Some(u) => u,
+            None => return Attest::NotAsked,
+        },
+    };
+    let mut slot: Option<Conn> = None;
+    let answer = match small_for(&mut slot, bind, &url, &opts, ATTESTATION_ANSWER_LIMIT, true).await {
+        Got::Body(b) => b,
+        Got::Absent => return Attest::Absent,
+        Got::Refused(c) => return Attest::Problem(refusal(stores::Store::GitHub, c)),
+        Got::Failed(e) => return Attest::Problem(format!("GitHub could not be asked about the file ({e})")),
+    };
+    let mut bundles = Vec::new();
+    let mut fetched = 0;
+    let mut failed: Option<String> = None;
+    for l in sigstore::attestations_in(&answer) {
+        match l {
+            Listed::Inline(b) => bundles.push(b),
+            Listed::At(u) if fetched < MAX_BUNDLE_FETCHES => {
+                fetched += 1;
+                // GitHub's own storage is another host than the one asked first; the address carries
+                // GitHub's own signature in its query, which is why that query is kept here.
+                match small_for(&mut None, bind, &u, &opts, sigstore::MAX_BUNDLE_BYTES, false).await {
+                    Got::Body(b) => {
+                        if let Some(j) = sigstore::unpack(&b) {
+                            bundles.push(j);
+                        }
+                    }
+                    Got::Failed(e) => {
+                        failed =
+                            Some(format!("GitHub's storage could not be asked for the attestation ({e})"))
+                    }
+                    _ => {}
+                }
+            }
+            Listed::At(_) => {}
+        }
+    }
+    match (bundles.is_empty(), failed) {
+        (false, _) => Attest::Bundles(bundles),
+        (true, Some(f)) => Attest::Problem(f),
+        (true, None) => Attest::Absent,
+    }
+}
+
+const ATTESTATION_ANSWER_LIMIT: usize = 1024 * 1024;
+const MAX_BUNDLE_FETCHES: usize = 3;

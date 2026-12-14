@@ -37,6 +37,8 @@ pub struct Spec {
     pub file_name: Option<String>,
     pub headers: Vec<(String, String)>,
     pub checksum: Option<Checksum>,
+    /// A minisign public key to check a signature beside the file with.
+    pub minisign_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +78,11 @@ pub struct Config {
     /// (so that a test can stand in for a store on its own computer).
     #[doc(hidden)]
     pub store_plan: Option<crate::proof::stores::Plan>,
+    /// Where to ask about attestations instead of GitHub's own address (for tests).
+    #[doc(hidden)]
+    pub attestations_api: Option<Url>,
+    /// Minisign public keys pinned for sites: (host, key).
+    pub minisign_pins: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -101,6 +108,8 @@ impl Default for Config {
             lookups: false,
             post_quantum_only: false,
             store_plan: None,
+            attestations_api: None,
+            minisign_pins: Vec::new(),
         }
     }
 }

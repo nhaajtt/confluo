@@ -31,7 +31,8 @@ OPTIONS (get):
       --system            let the operating system choose the route
       --proxy <url>       send everything through this proxy, e.g. http://user:password@proxy:3128
       --no-proxy          connect directly, whatever the system says (default: use the system's proxy)
-      --no-lookups        do not look for published hashes beside the file or in its store's index
+      --no-lookups        do not look for published hashes, signatures or attestations beside the file or in its store's index
+      --minisign-key KEY  check a signature file beside the download (file.minisig) with this minisign public key
       --post-quantum-only refuse connections that do not use a post-quantum key exchange
       --allow-metered <network>  also use this metered network (automatic mode leaves them out)
       --emulate-links <r,r>  pretend to have networks of these speeds (e.g. 4m,1m); for testing
@@ -60,6 +61,7 @@ struct Args {
     connections: Option<usize>,
     limit: u64,
     checksum: Option<Checksum>,
+    minisign_key: Option<String>,
     headers: Vec<(String, String)>,
     give_up: Option<Duration>,
     json: bool,
@@ -94,6 +96,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         connections: None,
         limit: 0,
         checksum: None,
+        minisign_key: None,
         headers: Vec::new(),
         give_up: None,
         json: false,
@@ -120,6 +123,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 a.connections = Some(value("--connections")?.parse().map_err(|_| "bad --connections")?);
             }
             "-l" | "--limit" => a.limit = parse_rate(&value("--limit")?).ok_or("bad --limit")?,
+            "--minisign-key" => {
+                let k = value("--minisign-key")?;
+                if !confluo_engine::proof::minisign::key_is_valid(&k) {
+                    return Err("bad --minisign-key".into());
+                }
+                a.minisign_key = Some(k);
+            }
             "--checksum" => {
                 a.checksum = Some(Checksum::parse(&value("--checksum")?).ok_or("bad --checksum")?)
             }
@@ -264,6 +274,7 @@ async fn get(args: Args) -> ExitCode {
         file_name: args.name,
         headers: args.headers,
         checksum: args.checksum,
+        minisign_key: args.minisign_key,
     };
     let started = Instant::now();
     let (json, quiet) = (args.json, args.quiet);

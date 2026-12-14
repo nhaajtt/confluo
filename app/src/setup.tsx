@@ -55,6 +55,21 @@ export function Setup() {
   const s = () => settings()!;
   const mode = () => s().networks.mode;
   const [bad, setBad] = createSignal(false);
+  const [pinSite, setPinSite] = createSignal("");
+  const [pinKey, setPinKey] = createSignal("");
+  const addPin = async () => {
+    const host = pinSite().trim().toLowerCase();
+    const key = pinKey().trim();
+    if (!host || !key) return;
+    const others = s().minisign_pins.filter((p) => p.host !== host);
+    await saveSettings({ minisign_pins: [...others, { host, key }] });
+    // The program keeps only a valid key for a plain host name.
+    if (s().minisign_pins.some((p) => p.host === host && p.key === key)) {
+      setPinSite("");
+      setPinKey("");
+      say(`Signature key kept for ${host}.`);
+    } else say("That is not a minisign public key for a site name.");
+  };
   const chosen = () => (s().networks.mode === "only" ? (s().networks as { names: string[] }).names : []);
   const usable = createMemo(() => interfaces().filter((i) => i.up && i.addrs.length > 0));
   const setNetworks = (n: Networks) => void saveSettings({ networks: n }).then(refreshNetwork);
@@ -206,6 +221,36 @@ export function Setup() {
             onChange={(on) => void saveSettings({ post_quantum_only: on })}
           />
           <p>When on, a connection whose key exchange is not post-quantum is refused before anything is sent over it. Sites that do not offer one, and links that are not encrypted, will not download.</p>
+        </section>
+
+        <section>
+          <h3>Signature keys</h3>
+          <p>A minisign public key kept for a site: a signature file beside a download from that site (the file's address plus .minisig) is checked with it, and the sentence under the file says so. Without a key, a signature found beside a file is not looked at.</p>
+          <For each={s().minisign_pins}>
+            {(p) => (
+              <div class="set">
+                <span>
+                  {p.host}
+                  <small>{p.key}</small>
+                </span>
+                <button aria-label={`Forget the key for ${p.host}`} onClick={() => void saveSettings({ minisign_pins: s().minisign_pins.filter((q) => q.host !== p.host) })}>
+                  Forget
+                </button>
+              </div>
+            )}
+          </For>
+          <label class="set">
+            <span>Site</span>
+            <input class="wide" type="text" aria-label="Site for the signature key" placeholder="downloads.example.org" value={pinSite()} onInput={(e) => setPinSite(e.currentTarget.value)} />
+          </label>
+          <label class="set">
+            <span>Key</span>
+            <input class="wide" type="text" aria-label="Minisign public key" placeholder="RWQ..." value={pinKey()} onInput={(e) => setPinKey(e.currentTarget.value)} />
+          </label>
+          <div class="set">
+            <span />
+            <button onClick={() => void addPin()}>Keep this key</button>
+          </div>
         </section>
 
         <section>
