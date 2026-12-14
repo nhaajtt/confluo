@@ -522,7 +522,13 @@ pub fn http_date(v: &str) -> Option<u64> {
     let mut hms = it.next()?.split(':');
     let mut field = || -> Option<u64> { hms.next()?.parse().ok() };
     let (h, mi, s) = (field()?, field()?, field()?);
-    if !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 || it.next()? != "GMT" || y < 1970 {
+    if !(1..=31).contains(&d)
+        || h > 23
+        || mi > 59
+        || s > 60
+        || it.next()? != "GMT"
+        || !(1970..=9999).contains(&y)
+    {
         return None;
     }
     // Days from the civil date (proleptic Gregorian), counted from 1970-01-01.
@@ -585,6 +591,9 @@ mod header_tests {
         // 1994-11-06 08:49:37 UTC is 784111777.
         assert_eq!(http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
         assert_eq!(http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777));
+        // A year no calendar has is not a date, and must not overflow the sum.
+        assert_eq!(http_date("0,2 sep-21011102122121-6:9:0-GMT"), None);
+        assert_eq!(http_date("Fri, 31 Dec 9999 23:59:59 GMT"), Some(253_402_300_799));
         assert_eq!(
             parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_767),
             Some(Duration::from_secs(10))
