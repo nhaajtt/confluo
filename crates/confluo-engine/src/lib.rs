@@ -14,6 +14,7 @@ pub mod ranges;
 pub mod routes;
 pub mod sched;
 pub mod secret;
+pub mod tls;
 pub mod tuner;
 
 pub use download::{Command, Config, Outcome, Phase, Route, Snapshot, Spec, Verdict, download};

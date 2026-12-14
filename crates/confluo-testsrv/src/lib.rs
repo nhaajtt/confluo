@@ -193,6 +193,16 @@ impl Drop for Server {
 impl Server {
     /// Starts a server on `bind` (use port 0 for any free port).
     pub async fn start(bind: SocketAddr, behavior: Behavior) -> io::Result<Self> {
+        Self::start_with(bind, behavior, None).await
+    }
+
+    /// Like [`Server::start`], speaking TLS when `tls` is given.
+    pub async fn start_with(
+        bind: SocketAddr,
+        behavior: Behavior,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> io::Result<Self> {
+        let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
         let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -210,12 +220,21 @@ impl Server {
                 while conns.try_join_next().is_some() {}
                 let _ = stream.set_nodelay(true);
                 let shared = accept_shared.clone();
+                let acceptor = acceptor.clone();
                 shared.stats.connections.fetch_add(1, Ordering::Relaxed);
                 conns.spawn(async move {
                     let svc = service_fn(move |req| handle(shared.clone(), peer, req));
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                    let http = hyper::server::conn::http1::Builder::new();
+                    match acceptor {
+                        Some(acceptor) => {
+                            if let Ok(stream) = acceptor.accept(stream).await {
+                                let _ = http.serve_connection(TokioIo::new(stream), svc).await;
+                            }
+                        }
+                        None => {
+                            let _ = http.serve_connection(TokioIo::new(stream), svc).await;
+                        }
+                    }
                 });
             }
         });
@@ -228,6 +247,11 @@ impl Server {
 
     pub fn url(&self) -> String {
         format!("http://{}/file", self.addr)
+    }
+
+    /// The file's address when the server speaks TLS (the name `localhost`).
+    pub fn https_url(&self) -> String {
+        format!("https://localhost:{}/file", self.addr.port())
     }
 
     /// A stable URL that redirects to the (possibly token-protected) file.
@@ -527,6 +551,49 @@ async fn handle(
         }
     });
     Ok(resp)
+}
+
+/// A made-up certificate authority and a server certificate it signed, for tests of
+/// HTTPS: nothing here is trusted by any real system.
+pub struct Pki {
+    /// The authority's certificate, DER.
+    pub ca_der: Vec<u8>,
+    server: Arc<rustls::ServerConfig>,
+}
+
+impl Pki {
+    /// An authority named `ca_name` and a certificate for `localhost` under it.
+    pub fn new(ca_name: &str) -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        let ca_key = KeyPair::generate().expect("key");
+        let mut ca_params = CertificateParams::new(Vec::new()).expect("params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, ca_name);
+        let ca = ca_params.self_signed(&ca_key).expect("CA");
+        let leaf_key = KeyPair::generate().expect("key");
+        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+            .expect("params")
+            .signed_by(&leaf_key, &Issuer::new(ca_params, ca_key))
+            .expect("leaf");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .expect("server certificate");
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self { ca_der: ca.der().to_vec(), server: Arc::new(cfg) }
+    }
+
+    pub async fn serve(&self, behavior: Behavior) -> Server {
+        Server::start_with(([127, 0, 0, 1], 0).into(), behavior, Some(self.server.clone()))
+            .await
+            .expect("bind test server")
+    }
 }
 
 #[cfg(test)]

@@ -12,24 +12,71 @@ const RESERVED: &[&str] = &[
     "LPT²", "LPT³", "CONIN$", "CONOUT$",
 ];
 
-/// File name from a `Content-Disposition` header value.
+/// Splits a header value into its parts at `;`, but not inside a quoted string.
+fn parameters(value: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut quoted, mut escaped) = (Vec::new(), 0, false, false);
+    for (i, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+/// The text of a parameter value: quotes removed, `\x` taken as `x`.
+fn unquote(val: &str) -> String {
+    let val = val.trim();
+    let Some(inner) = val.strip_prefix('"') else { return val.to_string() };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '"' => break,
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Bytes of a percent-encoded value decoded in the named character set.
+fn decode_charset(charset: &str, enc: &str) -> Option<String> {
+    let bytes: Vec<u8> = percent_decode_str(enc).collect();
+    if charset.eq_ignore_ascii_case("utf-8") {
+        String::from_utf8(bytes).ok()
+    } else if charset.eq_ignore_ascii_case("iso-8859-1") {
+        Some(bytes.iter().map(|&b| char::from(b)).collect())
+    } else {
+        None
+    }
+}
+
+/// File name from a `Content-Disposition` header value. The extended form
+/// (`filename*`, RFC 8187) wins over the plain one; `;` inside quotes belongs to the name.
 pub fn from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
-    for part in value.split(';').skip(1) {
+    for part in parameters(value).into_iter().skip(1) {
         let Some((key, val)) = part.split_once('=') else { continue };
         let key = key.trim().to_ascii_lowercase();
-        let val = val.trim();
         if key == "filename*" {
-            // RFC 5987: charset'lang'percent-encoded
-            let mut it = val.splitn(3, '\'');
+            // charset'language'percent-encoded
+            let mut it = val.trim().splitn(3, '\'');
             if let (Some(charset), Some(_), Some(enc)) = (it.next(), it.next(), it.next())
-                && charset.eq_ignore_ascii_case("utf-8")
-                && let Ok(s) = percent_decode_str(enc).decode_utf8()
+                && let Some(s) = decode_charset(charset, enc)
+                && !s.is_empty()
             {
-                return Some(s.into_owned());
+                return Some(s);
             }
         } else if key == "filename" {
-            plain = Some(val.trim_matches('"').replace("\\\"", "\""));
+            plain = Some(unquote(val));
         }
     }
     plain.filter(|s| !s.is_empty())
@@ -161,5 +208,27 @@ mod tests {
         let u = Url::parse("https://h/x/My%20File.iso?sig=1").unwrap();
         assert_eq!(from_url(&u).as_deref(), Some("My File.iso"));
         assert_eq!(from_url(&Url::parse("https://h/").unwrap()), None);
+    }
+
+    #[test]
+    fn disposition_edge_cases() {
+        let cd = from_content_disposition;
+        assert_eq!(cd("attachment; filename=\"a;b.zip\"").as_deref(), Some("a;b.zip"));
+        assert_eq!(
+            cd("attachment; filename=\"say \\\"hi\\\".txt\"; size=3").as_deref(),
+            Some("say \"hi\".txt")
+        );
+        assert_eq!(
+            cd("attachment; filename=\"r\u{e9}sum\u{e9} \u{4e2d}.pdf\"").as_deref(),
+            Some("r\u{e9}sum\u{e9} \u{4e2d}.pdf")
+        );
+        assert_eq!(cd("attachment; filename*=iso-8859-1''caf%E9.txt").as_deref(), Some("caf\u{e9}.txt"));
+        // An unknown character set falls back to the plain name.
+        assert_eq!(
+            cd("attachment; filename*=koi8-r''%C1; filename=\"plain.txt\"").as_deref(),
+            Some("plain.txt")
+        );
+        assert_eq!(cd("attachment; filename=\"unterminated"), Some("unterminated".into()));
+        assert_eq!(cd("attachment; filename=\"\""), None);
     }
 }

@@ -90,8 +90,8 @@ async fn ask(
 fn describe(requested: &Url, fetched: &Fetched, last: Option<u64>) -> Result<Probe> {
     let resp = &fetched.response;
     let status = resp.status();
-    let file_name = http::header_str(resp, "content-disposition")
-        .and_then(name::from_content_disposition)
+    let file_name = http::header_text(resp, "content-disposition")
+        .and_then(|v| name::from_content_disposition(&v))
         .or_else(|| name::from_url(&fetched.url))
         .or_else(|| name::from_url(requested));
     let mut out = Probe {

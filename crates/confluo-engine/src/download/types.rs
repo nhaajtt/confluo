@@ -63,6 +63,8 @@ pub struct Config {
     pub limiter: Arc<Limiter>,
     /// Resolution of the progress map in snapshots.
     pub map_cells: usize,
+    /// How HTTPS servers are verified; `None` is the system's trust.
+    pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
 }
 
 impl Default for Config {
@@ -83,6 +85,7 @@ impl Default for Config {
             give_up_after: None,
             limiter: Arc::default(),
             map_cells: 256,
+            tls: None,
         }
     }
 }
@@ -173,4 +176,7 @@ pub struct Snapshot {
     /// How long the last flush of the partial file to disk took, in milliseconds.
     pub flush_ms: u32,
     pub notes: Vec<String>,
+    /// Set when a certificate authority outside the public list vouches for the
+    /// connection (named here): whoever controls it can read the download.
+    pub read_by: Option<String>,
 }

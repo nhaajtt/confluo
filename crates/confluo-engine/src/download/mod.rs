@@ -102,6 +102,8 @@ struct Ctx {
     whole: bool,
     /// The connection the probe used, still open, for whichever worker starts first on that route.
     spare: Mutex<Vec<(Option<BindSpec>, Conn)>>,
+    /// The authority behind a connection that is not a public one, once seen.
+    read_by: Mutex<Option<String>>,
 }
 
 /// Keeps the per-route and per-source connection counts right however a worker ends.
@@ -251,6 +253,9 @@ async fn fetch(
             response
         }
     };
+    if let Some(who) = conn.as_ref().and_then(|c| c.read_by.clone()) {
+        ctx.read_by.lock().unwrap().get_or_insert(who);
+    }
     http::check_status(&resp)?;
     let mut resp_end = UNKNOWN_END;
     if ctx.whole {
@@ -474,6 +479,7 @@ pub async fn download(
         user_agent: cfg.user_agent.clone(),
         headers: spec.headers.clone(),
         secrets_for: Some(primary_url.clone()),
+        tls: cfg.tls.clone(),
         connect_timeout: cfg.connect_timeout,
         header_timeout: cfg.header_timeout,
     };
@@ -496,6 +502,7 @@ pub async fn download(
         steals: 0,
         flush_ms: 0,
         notes: notes.to_vec(),
+        read_by: None,
     };
 
     // ---- Probe, retrying over every route until one answers. ----
@@ -651,6 +658,7 @@ pub async fn download(
         first_byte_micros: AtomicU64::new(u64::MAX),
         whole,
         spare: Mutex::new(spare),
+        read_by: Mutex::new(None),
         cfg: cfg.clone(),
     });
 
@@ -1092,6 +1100,7 @@ pub async fn download(
             steals,
             flush_ms,
             notes: notes.clone(),
+            read_by: ctx.read_by.lock().unwrap().clone(),
         });
     };
 

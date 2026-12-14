@@ -5,7 +5,7 @@
 //! TCP connection, which defeats both per-interface routing and parallel TCP flows.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -19,8 +19,8 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use url::{Host, Url};
 
 use crate::error::{Error, Result};
@@ -29,23 +29,6 @@ const MAX_REDIRECTS: usize = 10;
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
-fn tls_config() -> Arc<ClientConfig> {
-    static CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CFG.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-        let mut cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("default TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    })
-    .clone()
-}
 
 /// Per-request settings shared by every connection of a download.
 #[derive(Debug, Clone)]
@@ -59,6 +42,8 @@ pub struct RequestOptions {
     /// The link the user gave. Cookies and credentials go only to that site, whatever
     /// address later requests are sent to. `None` means the URL of each call.
     pub secrets_for: Option<Url>,
+    /// How HTTPS servers are verified; `None` is the system's trust (see [`crate::tls`]).
+    pub tls: Option<Arc<ClientConfig>>,
 }
 
 impl Default for RequestOptions {
@@ -69,6 +54,7 @@ impl Default for RequestOptions {
             connect_timeout: Duration::from_secs(10),
             header_timeout: Duration::from_secs(20),
             secrets_for: None,
+            tls: None,
         }
     }
 }
@@ -165,6 +151,8 @@ pub struct Conn {
     /// Requests already sent on this connection.
     used: u32,
     pub remote: SocketAddr,
+    /// Who vouches for this connection when it is not a public authority.
+    pub read_by: Option<String>,
 }
 
 impl Drop for Conn {
@@ -179,14 +167,18 @@ impl Conn {
         let origin = Origin::of(url)?;
         let addrs = resolve(url).await?;
         let (tcp, remote) = confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?;
+        let mut read_by = None;
         let io: Box<dyn Io> = if origin.https {
             let name = ServerName::try_from(origin.host.trim_matches(['[', ']']).to_string())
                 .map_err(|e| Error::Tls(e.to_string()))?;
-            let tls = TlsConnector::from(tls_config());
+            let tls = TlsConnector::from(opts.tls.clone().unwrap_or_else(crate::tls::default_config));
             let stream = tokio::time::timeout(opts.connect_timeout, tls.connect(name, tcp))
                 .await
                 .map_err(|_| Error::Timeout("TLS handshake"))?
                 .map_err(|e| Error::Tls(e.to_string()))?;
+            if let Some(chain) = stream.get_ref().1.peer_certificates() {
+                read_by = crate::tls::read_by(chain);
+            }
             Box::new(stream)
         } else {
             Box::new(tcp)
@@ -195,7 +187,7 @@ impl Conn {
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(Self { origin, sender, task, used: 0, remote })
+        Ok(Self { origin, sender, task, used: 0, remote, read_by })
     }
 
     fn alive(&self) -> bool {
@@ -346,9 +338,9 @@ pub async fn get(
             }
         };
         if response.status().is_redirection()
-            && let Some(loc) = response.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+            && let Some(loc) = response.headers().get(header::LOCATION).map(text_of)
         {
-            let next = url.join(loc).map_err(|e| Error::InvalidUrl(e.to_string()))?;
+            let next = url.join(&loc).map_err(|e| Error::InvalidUrl(e.to_string()))?;
             if !started_local && is_local(&next) {
                 return Err(Error::Protocol("refused a redirect to a local address".into()));
             }
@@ -363,10 +355,66 @@ pub async fn get(
     Err(Error::TooManyRedirects)
 }
 
-/// Parses `Retry-After` given in seconds.
+/// A header value as text. Servers do send raw UTF-8 (file names, redirect targets)
+/// although only ASCII is allowed; anything that is not UTF-8 is read as Latin-1,
+/// which is what the old rules said such bytes were.
+pub fn text_of(v: &HeaderValue) -> String {
+    match std::str::from_utf8(v.as_bytes()) {
+        Ok(s) => s.to_string(),
+        Err(_) => v.as_bytes().iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+pub fn header_text(resp: &Response<Incoming>, name: &str) -> Option<String> {
+    resp.headers().get(name).map(text_of)
+}
+
+/// The longest a server's `Retry-After` is obeyed.
+const MAX_RETRY_AFTER: u64 = 120;
+
+/// `Retry-After` as seconds or as an HTTP date, measured from `now` (seconds since 1970).
+pub fn parse_retry_after(v: &str, now: u64) -> Option<Duration> {
+    let v = v.trim();
+    let secs = match v.parse::<u64>() {
+        Ok(s) => s,
+        Err(_) => http_date(v)?.saturating_sub(now),
+    };
+    Some(Duration::from_secs(secs.min(MAX_RETRY_AFTER)))
+}
+
+/// Seconds since 1970 of an HTTP date such as `Sun, 06 Nov 1994 08:49:37 GMT`
+/// (the only form servers are allowed to send now) or the older `Sunday, 06-Nov-94 08:49:37 GMT`.
+pub fn http_date(v: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] =
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let (_, rest) = v.split_once(',')?;
+    let mut it = rest.split([' ', '-']).filter(|p| !p.is_empty());
+    let d: u64 = it.next()?.parse().ok()?;
+    let name = it.next()?;
+    let m = MONTHS.iter().position(|m| name.get(..3).is_some_and(|x| x.eq_ignore_ascii_case(m)))? as u64 + 1;
+    let mut y: u64 = it.next()?.parse().ok()?;
+    if y < 100 {
+        y += if y < 70 { 2000 } else { 1900 };
+    }
+    let mut hms = it.next()?.split(':');
+    let mut field = || -> Option<u64> { hms.next()?.parse().ok() };
+    let (h, mi, s) = (field()?, field()?, field()?);
+    if !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 || it.next()? != "GMT" || y < 1970 {
+        return None;
+    }
+    // Days from the civil date (proleptic Gregorian), counted from 1970-01-01.
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let (era, yoe) = (yy / 400, yy % 400);
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era * 146_097 + doe).checked_sub(719_468)?;
+    Some(days * 86_400 + h * 3600 + mi * 60 + s)
+}
+
+/// Parses `Retry-After`, given in seconds or as a date.
 pub fn retry_after(resp: &Response<Incoming>) -> Option<Duration> {
-    let v = resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?;
-    v.trim().parse::<u64>().ok().map(|s| Duration::from_secs(s.min(120)))
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    parse_retry_after(resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?, now)
 }
 
 /// Turns a non-success status into an error.
@@ -394,6 +442,45 @@ pub fn content_length(resp: &Response<Incoming>) -> Option<u64> {
 
 pub fn header_str<'a>(resp: &'a Response<Incoming>, name: &str) -> Option<&'a str> {
     resp.headers().get(name)?.to_str().ok()
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_in_seconds_or_as_a_date() {
+        assert_eq!(parse_retry_after("7", 0), Some(Duration::from_secs(7)));
+        assert_eq!(parse_retry_after("100000", 0), Some(Duration::from_secs(120)));
+        // 1994-11-06 08:49:37 UTC is 784111777.
+        assert_eq!(http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_767),
+            Some(Duration::from_secs(10))
+        );
+        // A date in the past means "now", not a huge wait from wrapping.
+        assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 900_000_000), Some(Duration::ZERO));
+        for bad in [
+            "",
+            "soon",
+            "Sun, 32 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 PST",
+            "-5",
+        ] {
+            assert_eq!(parse_retry_after(bad, 0), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn header_bytes_that_are_not_ascii_are_kept() {
+        let utf8 =
+            HeaderValue::from_bytes("attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"".as_bytes()).unwrap();
+        assert_eq!(text_of(&utf8), "attachment; filename=\"r\u{e9}sum\u{e9}.pdf\"");
+        let latin1 = HeaderValue::from_bytes(b"/caf\xe9").unwrap();
+        assert_eq!(text_of(&latin1), "/caf\u{e9}");
+    }
 }
 
 #[cfg(test)]
