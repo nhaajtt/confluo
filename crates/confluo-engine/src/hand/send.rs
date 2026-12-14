@@ -222,6 +222,33 @@ pub async fn start(path: &Path, cfg: SendConfig) -> Result<Offering> {
     }
     let addrs: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr()).collect::<std::io::Result<_>>()?;
     let code = Code::new(secret, addrs)?;
+    let (shared, rx) = new_shared(file, &meta, &offer, secret)?;
+    STARTED.fetch_add(1, Ordering::Relaxed);
+    let stop = Arc::new(Notify::new());
+    let deadline = Instant::now() + cfg.life;
+    #[cfg(test)]
+    let kept = shared.clone();
+    let task = tokio::spawn(supervise(shared, listeners, cfg, stop.clone()));
+    Ok(Offering {
+        code,
+        offer,
+        state: rx,
+        stop,
+        deadline,
+        task,
+        #[cfg(test)]
+        shared: kept,
+    })
+}
+
+const BUDGET_UNIT: usize = 64 * 1024;
+
+fn new_shared(
+    file: File,
+    meta: &std::fs::Metadata,
+    offer: &Offer,
+    secret: [u8; 16],
+) -> Result<(Arc<Shared>, watch::Receiver<State>)> {
     let (tx, rx) = watch::channel(State::Waiting);
     let shared = Arc::new(Shared {
         secret,
@@ -244,25 +271,77 @@ pub async fn start(path: &Path, cfg: SendConfig) -> Result<Offering> {
         admission: Admission::default(),
         ids: AtomicU64::new(1),
     });
-    STARTED.fetch_add(1, Ordering::Relaxed);
-    let stop = Arc::new(Notify::new());
-    let deadline = Instant::now() + cfg.life;
-    #[cfg(test)]
-    let kept = shared.clone();
-    let task = tokio::spawn(supervise(shared, listeners, cfg, stop.clone()));
-    Ok(Offering {
-        code,
-        offer,
-        state: rx,
-        stop,
-        deadline,
-        task,
-        #[cfg(test)]
-        shared: kept,
-    })
+    Ok((shared, rx))
 }
 
-const BUDGET_UNIT: usize = 64 * 1024;
+/// Bytes that a receiver can read from a fuzzer's input and a place to put what is written.
+pub(super) struct FuzzIo<'a>(&'a [u8]);
+
+impl<'a> FuzzIo<'a> {
+    pub(super) fn new(data: &'a [u8]) -> Self {
+        Self(data)
+    }
+}
+
+impl AsyncRead for FuzzIo<'_> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let n = self.0.len().min(buf.remaining());
+        buf.put_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for FuzzIo<'_> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// For the fuzzers: whatever a receiver that has proven the secret sends, the code that uses the
+/// frames returns (no panic, no index out of range) and never sends more than the file holds.
+#[doc(hidden)]
+pub fn fuzz_requests(data: &[u8]) {
+    use std::sync::OnceLock;
+    static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+    let shared = SHARED
+        .get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("hand-fuzz-{}.bin", std::process::id()));
+            std::fs::write(&path, vec![7u8; 2 << 20]).expect("fuzz file");
+            let file = File::open(&path).expect("fuzz file");
+            let meta = file.metadata().expect("fuzz file");
+            let offer = Offer::new("a.bin".into(), meta.len()).expect("offer");
+            new_shared(file, &meta, &offer, [4; 16]).expect("shared").0
+        })
+        .clone();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let mut io = FuzzIo(data);
+        requests(&shared, &mut io).await;
+    });
+    // No piece is left counted after the connection ends.
+    assert_eq!(shared.budget.available_permits(), MAX_INFLIGHT / BUDGET_UNIT);
+}
 
 /// Opens the file for reading; where Windows allows it, nobody else can write to it meanwhile.
 fn open_shared(path: &Path) -> Result<File> {
@@ -713,7 +792,19 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(shared: &Arc<Shared>, s: &m
     }
 }
 
+/// A disk that sleeps: reads of the file called `sleepy.bin` wait until this long after the first one.
+#[cfg(test)]
+pub(super) static DISK_SLEEP: std::sync::Mutex<Option<(Duration, Option<Instant>)>> =
+    std::sync::Mutex::new(None);
+
 fn read_piece(shared: &Shared, index: u32) -> std::io::Result<(Vec<u8>, [u8; 32])> {
+    #[cfg(test)]
+    if shared.offer.name == "sleepy.bin" {
+        let wake = DISK_SLEEP.lock().unwrap().as_mut().map(|(d, at)| *at.get_or_insert(Instant::now() + *d));
+        if let Some(w) = wake {
+            std::thread::sleep(w.saturating_duration_since(Instant::now()));
+        }
+    }
     if !shared.unchanged() {
         return Err(std::io::ErrorKind::InvalidData.into());
     }

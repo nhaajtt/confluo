@@ -185,6 +185,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_hybrid_key_exchange_is_right() {
+        assert!(group_is_right(Some(NamedGroup::X25519MLKEM768)));
+        assert!(!group_is_right(Some(NamedGroup::X25519)));
+        assert!(!group_is_right(Some(NamedGroup::secp256r1)));
+        assert!(!group_is_right(None));
+    }
+
+    #[test]
     fn the_name_depends_on_the_secret_and_is_a_valid_host_name() {
         let a = server_name(&[1; 16]);
         assert_ne!(a, server_name(&[2; 16]));

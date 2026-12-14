@@ -34,6 +34,10 @@ mod tests;
 pub use addrs::{Network, networks};
 pub use code::{Code, CodeError};
 pub use receive::{Asked, Decision, Progress, ReceiveOptions, Received, Via, receive};
+#[doc(hidden)]
+pub use receive::{fuzz_lane, fuzz_list};
+#[doc(hidden)]
+pub use send::fuzz_requests;
 pub use send::{EndReason, Offering, SendConfig, State, offerings_started, start as offer};
 pub use wire::{Offer, OfferError, piece_size_for};
 #[doc(hidden)]

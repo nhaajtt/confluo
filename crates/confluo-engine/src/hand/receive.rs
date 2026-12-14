@@ -511,6 +511,13 @@ fn parse_list(b: &[u8], offer: &Offer) -> Option<Vec<(u32, [u8; 32])>> {
 }
 
 fn write_list(path: &Path, offer: &Offer, have: &[(u32, [u8; 32])]) -> std::io::Result<()> {
+    let b = encode_list(offer, have);
+    let tmp = path.with_extension("confluo-hand.tmp");
+    std::fs::write(&tmp, b)?;
+    disk::replace_file(&tmp, path)
+}
+
+fn encode_list(offer: &Offer, have: &[(u32, [u8; 32])]) -> Vec<u8> {
     let mut b = Vec::with_capacity(21 + have.len() * 36);
     b.extend_from_slice(LIST_MAGIC);
     b.extend_from_slice(&offer.piece.to_be_bytes());
@@ -520,9 +527,103 @@ fn write_list(path: &Path, offer: &Offer, have: &[(u32, [u8; 32])]) -> std::io::
         b.extend_from_slice(&i.to_be_bytes());
         b.extend_from_slice(h);
     }
-    let tmp = path.with_extension("confluo-hand.tmp");
-    std::fs::write(&tmp, b)?;
-    disk::replace_file(&tmp, path)
+    b
+}
+
+/// For the fuzzers: any bytes beside a part either are refused or are a list that reads back as
+/// itself, with every index inside the file.
+#[doc(hidden)]
+pub fn fuzz_list(data: &[u8]) {
+    // The offer comes from the header of the input when it makes a valid one, so that the
+    // parser is reached past its first check.
+    let size = data.get(9..17).and_then(|b| b.try_into().ok()).map_or(5 << 20, u64::from_be_bytes);
+    let Ok(offer) = Offer::new("a.bin".into(), size) else { return };
+    if let Some(list) = parse_list(data, &offer) {
+        assert!(list.len() <= offer.count() as usize && list.iter().all(|(i, _)| *i < offer.count()));
+        assert_eq!(parse_list(&encode_list(&offer, &list), &offer), Some(list));
+    }
+}
+
+/// For the fuzzers: whatever a sender that has proven the secret sends after a request, the
+/// receiver's use of it returns, and every piece it counts as there is on the disk, whole.
+#[doc(hidden)]
+pub fn fuzz_lane(data: &[u8]) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!("hand-fuzz-lane-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dir.join("p"))
+            .expect("file");
+        let offer = Offer::new("a.bin".into(), 3 << 20).expect("offer");
+        file.set_len(offer.size).expect("size");
+        let count = offer.count();
+        let run = Arc::new(Run {
+            code: Code::new([1; 16], vec!["127.0.0.1:9".parse().expect("address")]).expect("code"),
+            cfg: crypto::client_config().expect("config"),
+            offer: offer.clone(),
+            token: [2; 32],
+            pile: Mutex::new(Pile {
+                todo: (0..count).collect(),
+                flight: HashMap::new(),
+                have: vec![false; count as usize],
+                hashes: vec![[0; 32]; count as usize],
+                left: count,
+            }),
+            changed: Notify::new(),
+            writer: DiskWriter::start(file.try_clone().expect("clone"), RangeSet::new()),
+            done: AtomicU64::new(0),
+            lane_bytes: vec![AtomicU64::new(0)],
+            lane_alive: vec![std::sync::atomic::AtomicBool::new(true)],
+            depth: 6,
+            corrupt: std::sync::atomic::AtomicBool::new(false),
+            fatal: Mutex::new(None),
+        });
+        // Frames of the right shape, spoiled as the first bytes of the input say (a wrong index,
+        // a wrong hash, a cut), then the raw input: the lane meets both.
+        let mut input = Vec::new();
+        for want in 0..count {
+            let ctl = data.get(want as usize).copied().unwrap_or(0);
+            let len = offer.piece_len(want);
+            let seed = data.get(3..).filter(|d| !d.is_empty()).unwrap_or(&[0]);
+            let body: Vec<u8> = (0..len).map(|k| seed[k % seed.len()] ^ (k as u8)).collect();
+            let index = if ctl & 1 != 0 { want ^ (1 + u32::from(ctl >> 4)) } else { want };
+            let mut hash = *blake3::hash(&body).as_bytes();
+            if ctl & 2 != 0 {
+                hash[usize::from(ctl >> 2) % 32] ^= 1;
+            }
+            input.push(wire::PIECE);
+            input.extend_from_slice(&((36 + len) as u32).to_be_bytes());
+            input.extend_from_slice(&index.to_be_bytes());
+            input.extend_from_slice(&hash);
+            input.extend_from_slice(&body);
+            if ctl & 4 != 0 {
+                input.truncate(input.len() - 1 - usize::from(ctl >> 3));
+                break;
+            }
+        }
+        input.extend_from_slice(data);
+        let mut io = super::send::FuzzIo::new(&input);
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve_lane(&run, 0, &mut io)).await;
+        let durable = run.writer.sync().await.expect("sync");
+        for (i, hash) in verified(&run, None) {
+            let at = u64::from(i) * u64::from(offer.piece);
+            assert!(
+                durable.contains(at, at + offer.piece_len(i) as u64),
+                "piece {i} is counted, not written"
+            );
+            let mut buf = vec![0u8; offer.piece_len(i)];
+            super::read_exact_at(&file, &mut buf, at).expect("read");
+            assert_eq!(blake3::hash(&buf).as_bytes(), &hash, "piece {i} is not what was counted");
+        }
+        run.writer.close().await;
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 /// The file being made: `<name>.confluo` and the list beside it.

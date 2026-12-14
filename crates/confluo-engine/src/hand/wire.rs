@@ -247,6 +247,9 @@ pub fn fuzz_frames(data: &[u8]) {
             assert!(f.body.len() <= max_len(f.ty, MIN_PIECE).expect("allowed type"));
         }
     });
+    // And through what uses a frame: the sender's reading of requests, the receiver's of pieces.
+    super::send::fuzz_requests(data);
+    super::receive::fuzz_lane(data);
 }
 
 #[cfg(test)]
@@ -334,6 +337,7 @@ mod tests {
         let res = read_frame(&mut r, &[WANT], MIN_PIECE, None, None).await;
         assert_eq!(res.unwrap_err(), WireError::Slow);
         assert!(started.elapsed() >= FRAME_TIME);
+        assert!(started.elapsed() < FRAME_TIME + Duration::from_secs(1), "{:?}", started.elapsed());
         let none = read_frame(&mut a, &[WANT], MIN_PIECE, None, Some(Duration::from_secs(1))).await;
         assert_eq!(none.unwrap_err(), WireError::Slow);
     }
