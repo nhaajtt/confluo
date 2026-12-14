@@ -64,6 +64,11 @@ export async function clearFinished() {
 
 /// Cuts a network off or lets it back in. The last one stays.
 export async function cut(net: Net) {
+  if (net.metered && net.key) {
+    const rest = (settings()?.allow_metered ?? []).filter((k) => k !== net.key);
+    await saveSettings({ allow_metered: [...rest, net.key] });
+    return refreshNetwork().catch(() => {});
+  }
   const on = nets().filter((n) => n.on && n.cuttable).map((n) => n.id);
   const next = net.on ? on.filter((id) => id !== net.id) : [...on, net.id];
   if (!next.length) return say(`${net.label} is the last one carrying anything, so it stays.`, true);

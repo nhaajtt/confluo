@@ -19,6 +19,7 @@ rust() {
   cargo test --workspace ${exclude[@]+"${exclude[@]}"}
   node --check extension/background.js
   node --check extension/options.js
+  node --check scripts/e2e-window.mjs
   for f in site/*.js; do node --check "$f"; done
 }
 

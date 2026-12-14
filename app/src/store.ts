@@ -114,17 +114,26 @@ export interface Net {
   cuttable: boolean;
   /// How fast its cable or radio is, in bits a second; 0 when unknown.
   link: number;
+  /// Why it is kept out of automatic mode ("mobile data"), until it is let in.
+  metered?: string;
+  /// What the setting remembers it by.
+  key?: string;
 }
 
 export const nets = createMemo<Net[]>(() => {
   const used = routes();
   const ways = interfaces().filter((i) => i.up && i.has_gateway && i.addrs.length > 0);
   // while the system decides the way (one network, or a VPN), there is nothing to switch
+  // networks that cost per use are kept out until they are let in
+  const kept = (): Net[] =>
+    interfaces()
+      .filter((i) => i.up && i.has_gateway && i.addrs.length > 0 && i.metered && !used.some((r) => r.id === i.name))
+      .map((i) => ({ id: i.name, label: i.label, on: false, cuttable: true, link: i.link_bps, metered: i.metered!, key: i.key }));
   if (settings()?.networks.mode !== "only" && !used.some((r) => r.bound))
-    return used.map((r) => ({ id: r.id, label: ways.length === 1 ? ways[0]!.label : r.label, on: true, cuttable: false, link: ways.length === 1 ? ways[0]!.link_bps : 0 }));
-  const out: Net[] = ways.map((i) => ({ id: i.name, label: i.label, on: used.some((r) => r.id === i.name), cuttable: true, link: i.link_bps }));
+    return [...used.map((r) => ({ id: r.id, label: ways.length === 1 ? ways[0]!.label : r.label, on: true, cuttable: false, link: ways.length === 1 ? ways[0]!.link_bps : 0 })), ...kept()].slice(0, 6);
+  const out: Net[] = ways.filter((i) => !(i.metered && !used.some((r) => r.id === i.name))).map((i) => ({ id: i.name, label: i.label, on: used.some((r) => r.id === i.name), cuttable: true, link: i.link_bps }));
   for (const r of used) if (!out.some((n) => n.id === r.id)) out.push({ id: r.id, label: r.label, on: true, cuttable: r.bound, link: 0 });
-  return out.slice(0, 6);
+  return [...out, ...kept()].slice(0, 6);
 }, [], { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
 
 /// What a network is bringing in now, over all downloads.

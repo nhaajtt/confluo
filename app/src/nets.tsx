@@ -27,6 +27,7 @@ function Band(props: { net: Net }) {
   // the name is as wide as the network is strong, and narrow once it is cut
   const wide = () => (!props.net.on ? 62 : count("running") && totalRate() > 1 ? 74 + Math.round(8 * Math.min(1, share() * 1.5)) * 6.375 : 104);
   const says = () => {
+    if (props.net.metered) return `Metered (${props.net.metered}), kept out`;
     if (!props.net.on) return "Cut off";
     if (now().retrying) return "Not answering, trying again";
     if (now().links) return `${rate(now().rate)} over ${now().links} ${now().links === 1 ? "connection" : "connections"}`;
@@ -43,7 +44,7 @@ function Band(props: { net: Net }) {
             role="switch"
             aria-checked={props.net.on}
             aria-label={props.net.label}
-            title={props.net.on ? `Cut ${props.net.label} off` : `Let ${props.net.label} back in`}
+            title={props.net.metered ? `Let ${props.net.label} in although it is metered` : props.net.on ? `Cut ${props.net.label} off` : `Let ${props.net.label} back in`}
             onClick={() => void cut(props.net)}
           >
             <b style={{ "font-stretch": `${wide()}%` }}>{props.net.label}</b>

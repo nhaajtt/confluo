@@ -37,6 +37,7 @@ function facts(it: Item): string {
     case "paused":
       return `Paused at ${size}`;
     case "failed":
+      if (it.kept) return `It does not match its checksum. Kept as ${it.kept.split(/[\\/]/).pop()}`;
       return REFUSED[/answered (\d+)/.exec(it.error ?? "")?.[1] ?? ""] ?? it.error ?? "It did not work";
     case "completed":
       return `${bytes(it.size ?? it.done)}${it.finished_at ? `, finished ${clock(it.finished_at)}` : ""}`;
@@ -60,7 +61,7 @@ function More(props: { it: Item }) {
           <Show when={snap()!.shared_uplink}> These networks go through the same router, so together they are no faster than one.</Show>
           <Show when={!snap()!.resumable}> This server cannot resume: after an interruption the file starts again.</Show>
           <For each={snap()!.notes}>{(n) => <> {n}.</>}</For>
-          <Show when={snap()!.read_by}> This connection is read by {snap()!.read_by}, which your computer trusts.</Show>
+          <Show when={snap()!.read_by}> A certificate added to this PC lets {snap()!.read_by} read this connection.</Show>
         </p>
       </Show>
       <Show when={running()}>
@@ -87,9 +88,6 @@ function More(props: { it: Item }) {
       </p>
       <div class="acts">
         <button onClick={() => navigator.clipboard.writeText(props.it.urls.join(" | ")).then(() => say("Link copied."))}>Copy link</button>
-        <Show when={props.it.kept}>
-          <button onClick={() => void api.fetchAgain(props.it.id)}>Fetch again</button>
-        </Show>
         <Show when={props.it.status === "queued"}>
           <button onClick={() => void api.moveTo(props.it.id, 0)}>Make it next</button>
         </Show>
@@ -130,7 +128,9 @@ function File(props: { it: Item }) {
         <Show
           when={it().status === "completed"}
           fallback={
-            <button onClick={() => toggle(it())}>{it().status === "running" || it().status === "queued" ? "Pause" : it().status === "failed" ? "Try again" : "Resume"}</button>
+            <button onClick={() => (it().kept ? void api.fetchAgain(it().id) : toggle(it()))}>
+              {it().kept ? "Fetch again" : it().status === "running" || it().status === "queued" ? "Pause" : it().status === "failed" ? "Try again" : "Resume"}
+            </button>
           }
         >
           <button onClick={() => api.reveal(it().id).catch((e) => say(String(e), true))}>Show in folder</button>

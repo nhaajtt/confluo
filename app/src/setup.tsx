@@ -184,10 +184,11 @@ export function Setup() {
             <label class="set">
               <span>
                 Proxy address
-                <small>Like proxy.example:3128 or http://name:password@proxy.example:3128. The password is stored sealed for this user.</small>
+                <small>For example proxy.example:3128</small>
               </span>
               <input type="text" placeholder="host:port" value={s().proxy.url} onChange={(e) => void saveSettings({ proxy: { ...s().proxy, url: e.currentTarget.value.trim() } })} />
             </label>
+            <p>A password typed after the name (name:password@host) is kept sealed for this user, never in plain text.</p>
           </Show>
         </section>
 

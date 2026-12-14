@@ -106,6 +106,16 @@ fn set_settings(app: State<'_, App>, settings: Settings) -> Result<(), String> {
     Ok(())
 }
 
+/// The ports the browser link tries. `CONFLUO_BRIDGE_PORTS=a,b,c` replaces them, so a
+/// test copy never takes the ports of the installed app.
+fn bridge_ports() -> Vec<u16> {
+    std::env::var("CONFLUO_BRIDGE_PORTS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect::<Vec<u16>>())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| confluo_bridge::PORTS.to_vec())
+}
+
 #[tauri::command]
 fn interfaces() -> Vec<InterfaceView> {
     confluo_net::list_interfaces()
@@ -257,7 +267,7 @@ fn main() {
                 // not. If its ports are taken it keeps trying until one is free.
                 let bridge = confluo_bridge::keep(
                     token.clone(),
-                    confluo_bridge::PORTS.to_vec(),
+                    bridge_ports(),
                     on_offer,
                     std::time::Duration::from_secs(3),
                 );
