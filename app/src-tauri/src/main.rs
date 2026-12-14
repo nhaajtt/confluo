@@ -6,10 +6,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
-use confluo_bridge::{Bridge, Offer};
+use confluo_bridge::{Keeper, Offer};
 use confluo_engine::manager::{Event, ItemView, Manager, NewDownload, Settings};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager as _, State};
@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, Manager as _, State};
 struct App {
     manager: Manager,
     token: String,
-    bridge: Mutex<Option<Bridge>>,
+    bridge: Keeper,
     /// Whether links sent by the browser start by themselves or wait for a click.
     autostart: Arc<AtomicBool>,
     state_dir: PathBuf,
@@ -129,7 +129,7 @@ fn routes(app: State<'_, App>) -> Vec<RouteView> {
 #[tauri::command]
 fn bridge(app: State<'_, App>) -> BridgeView {
     BridgeView {
-        port: app.bridge.lock().unwrap().as_ref().map(|b| b.port),
+        port: app.bridge.port(),
         token: app.token.clone(),
         autostart: app.autostart.load(Ordering::Relaxed),
     }
@@ -242,13 +242,18 @@ fn main() {
                 let on_offer = Arc::new(move |offer: Offer| {
                     m.add(offer_to_download(offer, !auto.load(Ordering::Relaxed)))
                 });
-                // The bridge is optional: without it the app still works, the extension does not.
-                let bridge =
-                    confluo_bridge::serve(token.clone(), &confluo_bridge::PORTS, on_offer).await.ok();
+                // The bridge is optional: without it the app still works, the extension does
+                // not. If its ports are taken it keeps trying until one is free.
+                let bridge = confluo_bridge::keep(
+                    token.clone(),
+                    confluo_bridge::PORTS.to_vec(),
+                    on_offer,
+                    std::time::Duration::from_secs(3),
+                );
                 Ok::<_, std::io::Error>((manager, bridge))
             })?;
             forward_events(app.handle().clone(), &manager);
-            app.manage(App { manager, token, bridge: Mutex::new(bridge), autostart, state_dir });
+            app.manage(App { manager, token, bridge, autostart, state_dir });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

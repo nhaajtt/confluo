@@ -7,6 +7,7 @@ pub mod hash;
 pub mod http;
 pub mod journal;
 pub mod limit;
+pub mod link;
 pub mod manager;
 pub mod name;
 pub mod probe;

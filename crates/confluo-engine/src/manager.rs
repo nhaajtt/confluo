@@ -11,8 +11,10 @@ use tokio::sync::{Notify, broadcast, watch};
 use url::Url;
 
 use crate::download::{Command, Config, Outcome, Route, Snapshot, Spec, download};
+use crate::error::Error;
 use crate::hash::Checksum;
 use crate::limit::Limiter;
+use crate::link;
 use crate::routes::{RouteBook, Selection, watch_routes};
 use crate::secret;
 
@@ -108,6 +110,8 @@ pub struct ItemView {
     pub finished_at: Option<u64>,
     /// Live details while running.
     pub snapshot: Option<Snapshot>,
+    /// A finished file that did not match its checksum, kept under a name that says so.
+    pub kept: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +126,11 @@ pub enum Event {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
     id: u64,
+    /// The links with their secrets hidden (see [`link::redact`]).
     urls: Vec<String>,
+    /// The whole links, sealed, when any of them carries a secret.
+    #[serde(default)]
+    sealed_urls: Option<String>,
     dir: PathBuf,
     file_name: Option<String>,
     #[serde(default)]
@@ -145,6 +153,8 @@ struct Record {
     finished_at: Option<u64>,
     #[serde(default)]
     shown_name: String,
+    #[serde(default)]
+    kept: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -155,10 +165,16 @@ struct Saved {
     next_id: u64,
     #[serde(default)]
     items: Vec<Record>,
+    /// Rows this version could not read (written by another version, say). They are
+    /// written back untouched, so nothing in the list is ever lost by reading it.
+    #[serde(default)]
+    skipped: Vec<serde_json::Value>,
 }
 
 struct Item {
     rec: Record,
+    /// The whole links. Only in memory (and sealed on disk when they carry secrets).
+    urls: Vec<String>,
     /// Headers that are never written to disk in the clear.
     secret_headers: Vec<(String, String)>,
     snapshot: Option<Snapshot>,
@@ -185,6 +201,7 @@ impl Item {
             added_at: r.added_at,
             finished_at: r.finished_at,
             snapshot: self.snapshot.clone(),
+            kept: r.kept.clone(),
         }
     }
 }
@@ -193,6 +210,7 @@ struct State {
     settings: Settings,
     next_id: u64,
     items: Vec<Item>,
+    skipped: Vec<serde_json::Value>,
 }
 
 struct Inner {
@@ -240,6 +258,112 @@ pub fn check_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What follows the name of a file that failed its checksum.
+const KEPT_SUFFIX: &str = ".does-not-match";
+
+/// Reads the saved list piece by piece, so that one row or one setting that this
+/// version cannot read costs nothing else. Returns `None` only for text that is not a list at all.
+fn parse_saved(bytes: &[u8]) -> Option<Saved> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = value.as_object()?;
+    let settings = obj.get("settings").map(lenient_settings).unwrap_or_default();
+    let mut items = Vec::new();
+    let mut skipped: Vec<serde_json::Value> =
+        obj.get("skipped").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    for raw in obj.get("items").and_then(|v| v.as_array()).into_iter().flatten() {
+        match serde_json::from_value::<Record>(raw.clone()) {
+            Ok(rec) => items.push(rec),
+            Err(_) => skipped.push(raw.clone()),
+        }
+    }
+    let highest = items
+        .iter()
+        .map(|r| r.id)
+        .chain(skipped.iter().filter_map(|v| v.get("id")?.as_u64()))
+        .max()
+        .unwrap_or(0);
+    let next_id = obj.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0).max(highest + 1);
+    Some(Saved { settings, next_id, items, skipped })
+}
+
+/// Settings with every value this version understands kept and the rest left at their defaults.
+fn lenient_settings(v: &serde_json::Value) -> Settings {
+    if let Ok(s) = serde_json::from_value(v.clone()) {
+        return s;
+    }
+    let Ok(serde_json::Value::Object(mut base)) = serde_json::to_value(Settings::default()) else {
+        return Settings::default();
+    };
+    for (key, val) in v.as_object().into_iter().flatten() {
+        let mut trial = base.clone();
+        trial.insert(key.clone(), val.clone());
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(trial.clone())).is_ok() {
+            base = trial;
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(base)).unwrap_or_default()
+}
+
+/// The links as they are shown and written (secrets hidden), and the whole links
+/// sealed when any carries a secret and this system can seal them.
+fn hide_links(urls: &[String]) -> (Vec<String>, Option<String>) {
+    let parsed: Vec<Option<Url>> = urls.iter().map(|u| Url::parse(u).ok()).collect();
+    if !parsed.iter().flatten().any(link::has_secret) {
+        return (urls.to_vec(), None);
+    }
+    let shown = urls.iter().map(|u| link::redact_text(u)).collect();
+    let sealed = serde_json::to_vec(urls)
+        .ok()
+        .and_then(|plain| secret::seal(&plain))
+        .map(|sealed| base64::engine::general_purpose::STANDARD.encode(sealed));
+    (shown, sealed)
+}
+
+/// The whole links of a saved row. A row written before links were sealed is converted
+/// (the flag says so); a sealed one that cannot be opened here fails with a plain reason.
+fn restore_links(rec: &mut Record) -> (Vec<String>, bool) {
+    if let Some(b64) = &rec.sealed_urls {
+        let opened = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .ok()
+            .and_then(|sealed| secret::open(&sealed))
+            .and_then(|plain| serde_json::from_slice::<Vec<String>>(&plain).ok());
+        return match opened {
+            Some(urls) if rec.status != Status::Completed => (urls, false),
+            Some(_) => (rec.urls.clone(), false),
+            None => {
+                if !matches!(rec.status, Status::Completed) {
+                    rec.status = Status::Failed;
+                    rec.error = Some("the link carried a password or signature that cannot be read here; add the link again".into());
+                }
+                (rec.urls.clone(), false)
+            }
+        };
+    }
+    let parsed: Vec<Option<Url>> = rec.urls.iter().map(|u| Url::parse(u).ok()).collect();
+    if !parsed.iter().flatten().any(link::has_secret) {
+        return (rec.urls.clone(), false);
+    }
+    // An old list: the secrets are in the clear. Seal them (if the row still needs the
+    // links) and write only the hidden form from now on.
+    let full = rec.urls.clone();
+    if rec.status == Status::Completed {
+        rec.urls = full.iter().map(|u| link::redact_text(u)).collect();
+        return (rec.urls.clone(), true);
+    }
+    let (shown, sealed) = hide_links(&full);
+    rec.urls = shown;
+    if sealed.is_none() {
+        rec.status = Status::Failed;
+        rec.error = Some("the link carried a password or signature, which this system cannot keep safely; add the link again".into());
+    }
+    rec.sealed_urls = sealed;
+    if rec.shown_name.starts_with("http") {
+        rec.shown_name = link::redact_text(&rec.shown_name);
+    }
+    (full, true)
+}
+
 fn is_secret(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "cookie" | "authorization" | "proxy-authorization")
 }
@@ -257,7 +381,7 @@ impl Manager {
         std::fs::create_dir_all(state_dir)?;
         let file = state_dir.join("downloads.json");
         let on_disk = std::fs::read(&file).ok();
-        let parsed: Option<Saved> = on_disk.as_deref().and_then(|b| serde_json::from_slice(b).ok());
+        let parsed: Option<Saved> = on_disk.as_deref().and_then(parse_saved);
         if parsed.is_none() && on_disk.is_some_and(|b| !b.is_empty()) {
             // An unreadable list is set aside, not overwritten: it may still be repaired by hand.
             let _ = std::fs::rename(&file, file.with_extension("json.unreadable"));
@@ -266,8 +390,12 @@ impl Manager {
             settings: Settings { download_dir: default_download_dir.into(), ..Settings::default() },
             ..Saved::default()
         });
+        if saved.settings.download_dir == Path::new(".") {
+            saved.settings.download_dir = default_download_dir.into();
+        }
         saved.settings.max_concurrent = saved.settings.max_concurrent.clamp(1, 16);
         saved.settings.connections_per_network = saved.settings.connections_per_network.clamp(1, 64);
+        let mut converted = false;
         let items = saved
             .items
             .into_iter()
@@ -283,8 +411,11 @@ impl Manager {
                     .and_then(|sealed| secret::open(&sealed))
                     .and_then(|plain| serde_json::from_slice(&plain).ok())
                     .unwrap_or_default();
+                let (urls, changed) = restore_links(&mut rec);
+                converted |= changed;
                 Item {
                     rec,
+                    urls,
                     secret_headers,
                     snapshot: None,
                     control: None,
@@ -302,7 +433,12 @@ impl Manager {
         let routes = watch_routes(book.clone(), selection_rx);
         let (events, _) = broadcast::channel(256);
         let inner = Arc::new(Inner {
-            state: Mutex::new(State { settings: saved.settings, next_id: saved.next_id.max(1), items }),
+            state: Mutex::new(State {
+                settings: saved.settings,
+                next_id: saved.next_id.max(1),
+                items,
+                skipped: saved.skipped,
+            }),
             file,
             saving: Mutex::new(()),
             book,
@@ -312,6 +448,11 @@ impl Manager {
             events,
             wake: Notify::new(),
         });
+        if converted {
+            // A list from before links were sealed is rewritten at once, so that the
+            // old text with its secrets does not stay on disk.
+            inner.save();
+        }
         let pump = inner.clone();
         tokio::spawn(async move {
             loop {
@@ -368,9 +509,9 @@ impl Manager {
             return Err("no link given".into());
         }
         for u in &new.urls {
-            let url = Url::parse(u.trim()).map_err(|e| format!("{u}: {e}"))?;
+            let url = Url::parse(u.trim()).map_err(|e| format!("{}: {e}", link::redact_text(u)))?;
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                return Err(format!("{u}: only http and https links are supported"));
+                return Err(format!("{}: only http and https links are supported", link::redact_text(u)));
             }
         }
         if let Some(dir) = &new.dir {
@@ -398,10 +539,13 @@ impl Manager {
                 .file_name
                 .clone()
                 .or_else(|| Url::parse(&urls[0]).ok().and_then(|u| crate::name::from_url(&u)))
-                .unwrap_or_else(|| urls[0].clone());
+                .unwrap_or_else(|| link::redact_text(&urls[0]));
+            let (shown_urls, sealed_urls) = hide_links(&urls);
             let rec = Record {
                 id,
-                urls,
+                urls: shown_urls,
+                sealed_urls,
+                kept: None,
                 dir: new.dir.unwrap_or_else(|| st.settings.download_dir.clone()),
                 file_name: new.file_name.filter(|n| !n.trim().is_empty()),
                 headers: public,
@@ -418,6 +562,7 @@ impl Manager {
             };
             let item = Item {
                 rec,
+                urls,
                 secret_headers,
                 snapshot: None,
                 control: None,
@@ -467,6 +612,24 @@ impl Manager {
         });
     }
 
+    /// Fetches a file again that did not match its checksum: the kept copy is deleted
+    /// and the download starts from nothing.
+    pub fn fetch_again(&self, id: u64) {
+        self.inner.change(id, |item| {
+            if item.rec.status != Status::Failed {
+                return;
+            }
+            if let Some(kept) = item.rec.kept.take()
+                && kept.parent() == Some(item.rec.dir.as_path())
+                && kept.file_name().is_some_and(|n| n.to_string_lossy().ends_with(KEPT_SUFFIX))
+            {
+                let _ = std::fs::remove_file(kept);
+            }
+            item.rec.status = Status::Queued;
+            item.rec.error = None;
+        });
+    }
+
     /// Takes a download off the list. A partial file is always deleted; the
     /// finished file only when `delete_file` is set.
     pub fn remove(&self, id: u64, delete_file: bool) {
@@ -505,7 +668,7 @@ impl Manager {
                 {
                     let journal = crate::journal::journal_path(&part);
                     let ours = crate::journal::load(&journal).is_none_or(|j| {
-                        match (j.urls.first(), item.rec.urls.first().and_then(|u| Url::parse(u).ok())) {
+                        match (j.urls.first(), item.urls.first().and_then(|u| Url::parse(u).ok())) {
                             (Some(recorded), Some(url)) => crate::journal::same_link(recorded, url.as_str()),
                             _ => false,
                         }
@@ -563,6 +726,7 @@ impl Inner {
                 settings: st.settings.clone(),
                 next_id: st.next_id,
                 items: st.items.iter().map(|i| i.rec.clone()).collect(),
+                skipped: st.skipped.clone(),
             }
         };
         let Ok(bytes) = serde_json::to_vec_pretty(&saved) else { return };
@@ -605,7 +769,7 @@ impl Inner {
                 }
                 let conns = st.settings.connections_per_network;
                 let Some(item) = st.items.iter_mut().find(|i| i.rec.status == Status::Queued) else { return };
-                let urls: Vec<Url> = item.rec.urls.iter().filter_map(|u| Url::parse(u).ok()).collect();
+                let urls: Vec<Url> = item.urls.iter().filter_map(|u| Url::parse(u).ok()).collect();
                 let mut headers = item.rec.headers.clone();
                 headers.extend(item.secret_headers.iter().cloned());
                 let spec = Spec {
@@ -657,6 +821,9 @@ impl Inner {
                     match result {
                         Ok(Outcome::Completed { path, size }) => {
                             item.rec.status = Status::Completed;
+                            // A finished file has no more use for the whole link.
+                            item.rec.sealed_urls = None;
+                            item.urls.clone_from(&item.rec.urls);
                             item.rec.shown_name = path
                                 .file_name()
                                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -671,6 +838,9 @@ impl Inner {
                         Err(e) => {
                             item.rec.status = Status::Failed;
                             item.rec.error = Some(e.to_string());
+                            if let Error::Integrity { kept, .. } = &e {
+                                item.rec.kept.clone_from(kept);
+                            }
                         }
                     }
                     item.resume_when_stopped = false;

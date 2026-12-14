@@ -1,0 +1,72 @@
+{
+  "settings": {
+    "download_dir": "@FILES@",
+    "max_concurrent": 1,
+    "connections_per_network": 32,
+    "speed_limit": 0,
+    "network_limits": {},
+    "networks": {
+      "mode": "system"
+    }
+  },
+  "next_id": 4,
+  "items": [
+    {
+      "id": 1,
+      "urls": [
+        "http://127.0.0.1:48731/file?name=done.bin"
+      ],
+      "dir": "@FILES@",
+      "file_name": "done.bin",
+      "headers": [],
+      "sealed_headers": null,
+      "checksum": null,
+      "status": "completed",
+      "error": null,
+      "path": "@FILES@/done.bin",
+      "size": 1048576,
+      "done": 1048576,
+      "added_at": 1797216965,
+      "finished_at": 1797216967,
+      "shown_name": "done.bin"
+    },
+    {
+      "id": 2,
+      "urls": [
+        "http://127.0.0.1:48731/file?name=half.bin"
+      ],
+      "dir": "@FILES@",
+      "file_name": "half.bin",
+      "headers": [],
+      "sealed_headers": null,
+      "checksum": null,
+      "status": "paused",
+      "error": null,
+      "path": null,
+      "size": 1048576,
+      "done": 262144,
+      "added_at": 1797216967,
+      "finished_at": null,
+      "shown_name": "half.bin"
+    },
+    {
+      "id": 3,
+      "urls": [
+        "http://127.0.0.1:48731/file?name=later.bin"
+      ],
+      "dir": "@FILES@",
+      "file_name": "later.bin",
+      "headers": [],
+      "sealed_headers": null,
+      "checksum": null,
+      "status": "paused",
+      "error": null,
+      "path": null,
+      "size": null,
+      "done": 0,
+      "added_at": 1797216968,
+      "finished_at": null,
+      "shown_name": "later.bin"
+    }
+  ]
+}

@@ -281,6 +281,46 @@ pub async fn serve(token: String, ports: &[u16], on_offer: Arc<OnOffer>) -> io::
     Err(last)
 }
 
+/// A bridge that keeps trying: if every port is taken when it starts (another program,
+/// or a second copy of Confluo that is closing), it tries again every few seconds and
+/// comes up by itself as soon as one is free.
+pub struct Keeper {
+    state: Arc<std::sync::Mutex<Option<u16>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Keeper {
+    /// The port the bridge answers on, once it has one.
+    pub fn port(&self) -> Option<u16> {
+        *self.state.lock().unwrap()
+    }
+}
+
+/// Starts a [`Keeper`] that tries `ports` again every `retry` until one is free.
+pub fn keep(token: String, ports: Vec<u16>, on_offer: Arc<OnOffer>, retry: std::time::Duration) -> Keeper {
+    let state = Arc::new(std::sync::Mutex::new(None));
+    let shown = state.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            match serve(token.clone(), &ports, on_offer.clone()).await {
+                Ok(bridge) => {
+                    *shown.lock().unwrap() = Some(bridge.port);
+                    // The listener lives as long as `bridge`; this task only holds it.
+                    std::future::pending::<()>().await;
+                }
+                Err(_) => tokio::time::sleep(retry).await,
+            }
+        }
+    });
+    Keeper { state, task }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +448,28 @@ mod tests {
         let read = tokio::time::timeout(BODY_TIMEOUT * 3, s.read_to_string(&mut out)).await;
         assert!(read.is_ok(), "the bridge waited for the rest of the body for ever");
         assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_bridge_comes_up_once_its_port_is_free() {
+        // Hold a port, ask the keeper for exactly that port, then let go of it.
+        let holder = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let on_offer: Arc<OnOffer> = Arc::new(move |o| {
+            sink.lock().unwrap().push(o.url);
+            Ok(1)
+        });
+        let keeper = keep("t".into(), vec![port], on_offer, std::time::Duration::from_millis(50));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(keeper.port(), None, "the port was taken");
+        drop(holder);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while keeper.port().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the bridge never came up");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(keeper.port(), Some(port));
     }
 }

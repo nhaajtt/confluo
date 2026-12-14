@@ -971,6 +971,15 @@ pub async fn download(
                 None => {}
             }
         }
+        // Networks behind one router share one connection to the internet and one
+        // router that has to keep track of every connection: each tuning itself up to
+        // the limit would ask it for that many times the number.
+        let mut per_gateway: HashMap<String, usize> = HashMap::new();
+        for r in runs.values() {
+            if let Some(u) = &r.shared.route.uplink {
+                *per_gateway.entry(u.clone()).or_default() += r.shared.active.load(Ordering::Acquire);
+            }
+        }
         for id in &order {
             let Some(run) = runs.get_mut(id) else { continue };
             let bytes = run.shared.bytes.load(Ordering::Relaxed);
@@ -1006,7 +1015,12 @@ pub async fn download(
             // While a route is failing, one connection keeps testing it.
             let want = if run.failures > 0 { 1 } else { target };
             let mut active = active;
-            while active < want && total_active < conns_total && budget > 0 {
+            let gateway = run.shared.route.uplink.clone();
+            while active < want
+                && total_active < conns_total
+                && budget > 0
+                && gateway.as_ref().is_none_or(|g| per_gateway.get(g).copied().unwrap_or(0) < cfg.conns_max)
+            {
                 let source = pick_source(&ctx.sources);
                 let guard = ActiveGuard::new(ctx.clone(), run.shared.clone(), source);
                 let handle = workers.spawn(worker(guard, None));
@@ -1014,6 +1028,9 @@ pub async fn download(
                 active += 1;
                 total_active += 1;
                 budget -= 1;
+                if let Some(g) = &gateway {
+                    *per_gateway.entry(g.clone()).or_default() += 1;
+                }
             }
         }
 
@@ -1231,10 +1248,9 @@ pub async fn download(
                     return Err(Error::Integrity { expected: expected.hex, actual, kept });
                 }
             }
-            // The name was free when the download started; make sure it still is.
-            let name = name::unique(&spec.dir, &paths.name, Path::exists);
-            let dest = spec.dir.join(name);
-            disk::replace_file(&paths.part, &dest).map_err(Error::Disk)?;
+            // The name was free when the download started; it may not be any more, and
+            // another program may take it this very moment. The move never replaces.
+            let dest = disk::place_new(&paths.part, &spec.dir, &paths.name).map_err(Error::Disk)?;
             disk::mark_from_internet(&dest, &primary.url);
             journal::remove(&paths.journal);
             Ok(Outcome::Completed { path: dest, size: total })

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use confluo_engine::manager::{Event, Manager, Networks, NewDownload, Settings, Status};
 use confluo_testsrv::{Behavior, Server, content};
+use sha2::{Digest as _, Sha256};
 
 const MIB: u64 = 1 << 20;
 
@@ -287,4 +288,132 @@ async fn odd_download_folders_are_refused() {
         assert!(check_folder(Path::new(r"\\nas\share\downloads")).is_ok());
     }
     assert!(m.list().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_in_a_link_are_neither_shown_nor_written() {
+    let srv = Server::local(Behavior { size: MIB, seed: 21, ..Default::default() }).await;
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let link = srv.url().replacen("http://", "http://me:hunter2@", 1) + "?X-Amz-Signature=deadbeef01&n=7";
+    let id = {
+        let m = Manager::open(state.path(), files.path()).unwrap();
+        m.set_settings(settings(files.path(), 1));
+        let id = m.add(NewDownload { paused: true, ..new(link, "s.bin") }).unwrap();
+        let shown = m.list().remove(0).urls.concat();
+        assert!(!shown.contains("hunter2") && !shown.contains("deadbeef01"), "{shown}");
+        assert!(shown.contains("n=7"), "{shown}");
+        id
+    };
+    let on_disk = std::fs::read_to_string(state.path().join("downloads.json")).unwrap();
+    assert!(!on_disk.contains("hunter2") && !on_disk.contains("deadbeef01"), "secrets on disk");
+
+    // After a restart the whole link is still known (sealed for this user, where the
+    // system can do that), so the download carries on; elsewhere it says why it cannot.
+    let m = Manager::open(state.path(), files.path()).unwrap();
+    m.set_settings(settings(files.path(), 1));
+    m.resume(id);
+    if cfg!(windows) {
+        wait_for(&m, "completion", |m| m.list()[0].status == Status::Completed).await;
+        assert_eq!(std::fs::read(files.path().join("s.bin")).unwrap(), content(21, MIB));
+        let after = std::fs::read_to_string(state.path().join("downloads.json")).unwrap();
+        assert!(
+            !after.contains("hunter2") && !after.contains("sealed_urls\": \""),
+            "a finished row keeps no sealed link"
+        );
+    } else {
+        wait_for(&m, "a plain failure", |m| m.list()[0].status == Status::Failed).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_from_before_links_were_sealed_is_converted() {
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let old = serde_json::json!({
+        "settings": { "download_dir": files.path(), "max_concurrent": 1, "networks": { "mode": "system" } },
+        "next_id": 3,
+        "items": [{
+            "id": 1, "urls": ["https://bob:s3cret@example.com/a.zip?token=abc999"], "dir": files.path(),
+            "file_name": null, "status": "paused", "added_at": 1, "shown_name": "a.zip"
+        }, {
+            "id": 2, "urls": ["https://example.com/c.zip?sig=zzz888"], "dir": files.path(),
+            "file_name": null, "status": "completed", "path": files.path().join("c.zip"),
+            "size": 5, "done": 5, "added_at": 1, "shown_name": "c.zip"
+        }]
+    });
+    std::fs::write(state.path().join("downloads.json"), serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+    let m = Manager::open(state.path(), files.path()).unwrap();
+    let list = m.list();
+    assert_eq!(list.len(), 2);
+    let shown = list.iter().flat_map(|i| i.urls.clone()).collect::<Vec<_>>().concat();
+    assert!(!shown.contains("s3cret") && !shown.contains("abc999") && !shown.contains("zzz888"), "{shown}");
+    let on_disk = std::fs::read_to_string(state.path().join("downloads.json")).unwrap();
+    assert!(!on_disk.contains("s3cret") && !on_disk.contains("abc999") && !on_disk.contains("zzz888"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_row_this_version_cannot_read_costs_nothing_else() {
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let list = serde_json::json!({
+        "settings": {
+            "download_dir": files.path(), "max_concurrent": 2, "speed_limit": 12345,
+            "networks": { "mode": "teleport", "names": [] }
+        },
+        "next_id": 2,
+        "items": [
+            { "id": 1, "urls": ["https://example.com/a.bin"], "dir": files.path(), "status": "completed",
+              "path": files.path().join("a.bin"), "size": 1, "done": 1, "added_at": 1, "shown_name": "a.bin" },
+            { "id": 7, "urls": ["https://example.com/b.bin"], "dir": files.path(), "status": "verifying_in_a_future_version",
+              "added_at": 1, "shown_name": "b.bin" },
+            { "id": 3, "urls": ["https://example.com/c.bin"], "dir": files.path(), "status": "paused",
+              "added_at": 1, "shown_name": "c.bin", "a_field_from_the_future": [1, 2] }
+        ]
+    });
+    std::fs::write(state.path().join("downloads.json"), serde_json::to_vec(&list).unwrap()).unwrap();
+    let m = Manager::open(state.path(), files.path()).unwrap();
+    let names: Vec<_> = m.list().iter().map(|i| i.file_name.clone()).collect();
+    assert_eq!(names, ["a.bin", "c.bin"]);
+    let s = m.settings();
+    assert_eq!(
+        (s.max_concurrent, s.speed_limit),
+        (2, 12345),
+        "the readable settings survive an unreadable one"
+    );
+    assert_eq!(s.download_dir, files.path());
+    // The row that could not be read is not lost: it is written back as it was, and
+    // new downloads do not take its number.
+    let id = m.add(NewDownload { paused: true, ..new("http://127.0.0.1:1/x".into(), "n.bin") }).unwrap();
+    assert!(id > 7, "{id}");
+    let back: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.path().join("downloads.json")).unwrap()).unwrap();
+    assert_eq!(back["skipped"][0]["status"], "verifying_in_a_future_version");
+    assert!(!state.path().join("downloads.json.unreadable").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_fails_its_checksum_is_kept_until_fetched_again() {
+    let srv = Server::local(Behavior {
+        size: MIB,
+        seed: 31,
+        corrupt_at: Some(1000),
+        corrupt_count: 1,
+        ..Default::default()
+    })
+    .await;
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let m = Manager::open(state.path(), files.path()).unwrap();
+    m.set_settings(settings(files.path(), 1));
+    let sum: String = Sha256::digest(content(31, MIB)).iter().map(|b| format!("{b:02x}")).collect();
+    let id = m.add(NewDownload { checksum: Some(sum), ..new(srv.url(), "x.bin") }).unwrap();
+    wait_for(&m, "the mismatch", |m| m.list()[0].status == Status::Failed).await;
+    let kept = m.list()[0].kept.clone().expect("the wrong file is kept");
+    assert!(kept.exists() && !files.path().join("x.bin").exists());
+    assert!(m.list()[0].error.as_deref().unwrap().contains("does not match"));
+    m.fetch_again(id);
+    wait_for(&m, "the second fetch", |m| m.list()[0].status == Status::Completed).await;
+    assert!(!kept.exists(), "the wrong copy is deleted when fetching again");
+    assert_eq!(std::fs::read(files.path().join("x.bin")).unwrap(), content(31, MIB));
 }

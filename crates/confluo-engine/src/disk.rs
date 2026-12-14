@@ -6,7 +6,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -198,6 +198,62 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Moves `from` to `to` only if nothing is at `to`, in one step the file system makes
+/// atomic: a file that appears there a moment before is never overwritten.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (a, b) = (wide(from), wide(to));
+        // SAFETY: both buffers are NUL-terminated and live for the call; flag 0 means
+        // "do not replace an existing file".
+        if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // A hard link fails when the name exists; the old name is dropped once it holds.
+        match std::fs::hard_link(from, to) {
+            Ok(()) => std::fs::remove_file(from),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+            // A file system without hard links: the best that can be done is to look first.
+            Err(_) if !to.exists() => std::fs::rename(from, to),
+            Err(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        }
+    }
+}
+
+/// Moves the finished part file into `dir` as `name`, or as `name (1)`, `name (2)`, ...
+/// when the name is taken, also when it was taken a moment ago by someone else. Never
+/// replaces a file. Returns where the file went.
+pub fn place_new(from: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let mut wait = std::time::Duration::from_millis(2);
+    let mut waited = std::time::Duration::ZERO;
+    let mut taken = 0u32;
+    loop {
+        let candidate = dir.join(crate::name::unique(dir, name, Path::exists));
+        match move_no_replace(from, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && taken < 1000 => taken += 1,
+            // Held open by a scanner for a moment, as in `replace_file`.
+            Err(e)
+                if e.kind() == io::ErrorKind::PermissionDenied
+                    && waited < std::time::Duration::from_secs(2) =>
+            {
+                std::thread::sleep(wait);
+                waited += wait;
+                wait = (wait * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Reads `len` bytes of `path` from `offset`.
 pub fn read_at(path: &Path, offset: u64, len: u64) -> io::Result<Vec<u8>> {
     let file = File::open(path)?;
@@ -356,6 +412,42 @@ mod tests {
             let e = w.sync().await.unwrap_err();
             assert_ne!(e.kind(), io::ErrorKind::BrokenPipe, "the cause was lost: {e}");
         }
+    }
+
+    #[test]
+    fn a_name_taken_a_moment_ago_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.part"), dir.path().join("b.part"));
+        std::fs::write(&a, b"first").unwrap();
+        std::fs::write(&b, b"second").unwrap();
+        std::fs::write(dir.path().join("f.bin"), b"someone else's").unwrap();
+        let one = place_new(&a, dir.path(), "f.bin").unwrap();
+        let two = place_new(&b, dir.path(), "f.bin").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("f.bin")).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read(one).unwrap(), b"first");
+        assert_eq!(std::fs::read(two).unwrap(), b"second");
+        assert!(!a.exists() && !b.exists());
+    }
+
+    #[test]
+    fn many_downloads_finishing_together_each_get_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let d = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let part = d.join(format!("p{i}.part"));
+                    std::fs::write(&part, format!("{i}")).unwrap();
+                    place_new(&part, &d, "same.bin").unwrap()
+                })
+            })
+            .collect();
+        let mut got: Vec<String> =
+            handles.into_iter().map(|h| std::fs::read_to_string(h.join().unwrap()).unwrap()).collect();
+        got.sort();
+        let mut want: Vec<String> = (0..16).map(|i| i.to_string()).collect();
+        want.sort();
+        assert_eq!(got, want, "a file was overwritten");
     }
 }
 

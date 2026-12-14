@@ -159,7 +159,7 @@ export function Setup() {
           <Show when={bridge()} keyed>
             {(b) => (
               <>
-                <Show when={b.port} fallback={<p>The link to the browser is off: another program uses its port.</p>}>
+                <Show when={b.port} fallback={<p>The link to the browser is off for now: another program uses its port. Confluo keeps trying and connects by itself when it is free.</p>}>
                   <div class="set">
                     <span>
                       Pairing code for the extension
