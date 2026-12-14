@@ -226,7 +226,7 @@ export function Setup() {
             label="Ask each network's own DNS servers"
             onChange={(on) => void saveSettings({ own_dns: on })}
           />
-          <p>When on, the name of a site is asked of the DNS servers your system lists for the network a connection leaves through, so each network finds its own nearest server. Names your system answers by itself (the hosts file, company and home names) and any answer that looks wrong still go to the system, which is also asked when a network's server is slow. Off, every name goes to the system only.</p>
+          <p>When two or more networks are in use, the name of a site is asked of Windows through the network a connection leaves through, so each network finds its own nearest server. Your DNS settings (encrypted DNS, a VPN's resolver, company rules) still apply, because Windows does the asking. Any answer that looks wrong, or is slow, goes to the system as before. Off, every name goes to the system only.</p>
         </section>
 
         <section>

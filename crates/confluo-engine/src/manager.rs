@@ -595,6 +595,17 @@ impl Manager {
             resolver: crate::dns::Resolver::new(initial_own_dns),
         });
         {
+            // The per-network DNS question is for two or more networks in use.
+            let mut rx = inner.routes.clone();
+            let resolver = inner.resolver.clone();
+            resolver.set_networks_in_use(rx.borrow().len());
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    resolver.set_networks_in_use(rx.borrow().len());
+                }
+            });
+        }
+        {
             let settings = inner.state.lock().unwrap().settings.proxy.clone();
             *inner.proxies.lock().unwrap() = Arc::new(build_proxies(&settings, None));
         }

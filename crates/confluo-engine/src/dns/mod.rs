@@ -1,26 +1,32 @@
-//! Each network speaks for itself: a name is asked of the DNS servers of the network the
-//! connection will leave through, so a provider's nearest server is the one that answers.
+//! Each network speaks for itself: with two or more networks in use, a name is asked through the
+//! network the connection will leave through, so a provider's nearest server is the one that
+//! answers.
+//!
+//! Windows does the asking (`DnsQueryEx` with the index of the interface, see [`os`]). It obeys
+//! what the owner set up for that network: encrypted DNS (per network or per server), the Name
+//! Resolution Policy Table, the hosts file and its own cache. Nothing here sends a DNS question
+//! of its own, so nothing here can undo a privacy setting. Where the system cannot ask through a
+//! given network (every other system), the system resolver answers, as it always did.
 //!
 //! The rules, in the order they matter:
 //!
 //! - It never makes a download fail that works today. Anything that is not a clean, believable
-//!   answer (a timeout, SERVFAIL, REFUSED, "no such name", a truncated or mismatched answer, a
-//!   public name answered with an address inside the network) sends the question to the system
-//!   resolver at once. The system resolver is also started when the network's own server has not
-//!   answered in [`FALLBACK_AFTER`], and whichever answers first is used, so connecting is never
-//!   slower than the system alone by more than that.
-//! - Names the system answers from other sources (hosts file, `.local`, single labels, search
-//!   suffixes, the Windows policy table) always go to the system ([`policy`]).
+//!   answer (no answer, a failure, "no such name", a public name answered with an address inside
+//!   the network) sends the question to the system resolver at once. The system resolver is also
+//!   started when the network has not answered in [`FALLBACK_AFTER`], and whichever answers
+//!   first is used, so connecting is never slower than the system alone by more than that.
+//! - With one network in use nothing changes: the system resolver answers. Only the HTTPS record
+//!   (the keys for Encrypted ClientHello) is asked of Windows, through that network.
 //! - Behind a proxy no name is looked up here at all (the caller does not ask).
-//! - Nothing new is asked: only the DNS servers the system itself lists for that network.
+//! - A network is put aside for a minute only after [`SEVERAL`] questions in a row got no answer
+//!   at all. A name that does not exist is an answer.
 //! - The off switch means exactly today's behaviour.
 
-pub mod policy;
-pub mod wire;
+pub mod os;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,23 +34,25 @@ use confluo_net::BindSpec;
 
 use crate::Result;
 
-/// How long the network's own server has before the system resolver is asked too.
+pub use os::{Found, Reject, TYPE_A, TYPE_AAAA, TYPE_HTTPS};
+
+/// How long the network has before the system resolver is asked too.
 pub const FALLBACK_AFTER: Duration = Duration::from_millis(150);
-/// How long one network's server may take in all.
+/// How long one network may take in all.
 const ASK_FOR: Duration = Duration::from_millis(700);
-/// After a network's servers failed, this long nothing is asked of them.
-const BROKEN_FOR: Duration = Duration::from_secs(60);
-const POLICY_FOR: Duration = Duration::from_secs(30);
-const INTERFACES_FOR: Duration = Duration::from_secs(10);
-const MAX_CACHED: usize = 2048;
+/// After this many questions in a row without any answer, a network is left alone for a while.
+pub const SEVERAL: u32 = 3;
+const ASIDE_FOR: Duration = Duration::from_secs(60);
 
 /// What stands in for the system resolver in tests.
 pub type SystemStub = Arc<dyn Fn(&str, u16) -> Result<Vec<SocketAddr>> + Send + Sync>;
+/// What stands in for Windows' question through an interface in tests: interface index, name, type.
+pub type AskStub = Arc<dyn Fn(u32, &str, u16) -> std::result::Result<Found, Reject> + Send + Sync>;
 
 /// Where an answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// The DNS servers of the network the connection leaves through.
+    /// The system, asked through the network the connection leaves through.
     Network,
     /// The system resolver, and why.
     System(&'static str),
@@ -64,23 +72,19 @@ pub struct Counts {
     pub system: AtomicU64,
 }
 
-struct Cached {
-    addrs: Vec<IpAddr>,
-    ech: Option<Vec<u8>>,
-    until: Instant,
+#[derive(Default)]
+struct Silence {
+    in_a_row: u32,
+    aside_until: Option<Instant>,
 }
 
 /// Resolves names per network. Cheap to share.
 pub struct Resolver {
     on: AtomicBool,
-    cache: Mutex<HashMap<(u32, String, bool), Cached>>,
-    broken: Mutex<HashMap<u32, Instant>>,
-    policy: Mutex<Option<(Instant, Arc<policy::Policy>)>>,
-    interfaces: Mutex<Option<(Instant, Vec<confluo_net::Interface>)>>,
-    /// Servers to use instead of the interface's own (tests with made-up servers).
-    servers: Mutex<Option<Vec<SocketAddr>>>,
-    policy_override: Mutex<Option<policy::Policy>>,
-    /// The system resolver replaced by this (tests).
+    /// How many networks downloads use right now.
+    networks: AtomicUsize,
+    silence: Mutex<HashMap<u32, Silence>>,
+    ask_override: Mutex<Option<AskStub>>,
     system_override: Mutex<Option<SystemStub>>,
     pub counts: Counts,
 }
@@ -91,16 +95,44 @@ impl std::fmt::Debug for Resolver {
     }
 }
 
+/// A name that may be asked: letters, digits, hyphen and underscore labels (internationalised
+/// names arrive already in their `xn--` form), at most 253 characters.
+pub fn clean_name(name: &str) -> Option<String> {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !l.starts_with('-')
+    };
+    (!n.is_empty() && n.len() <= 253 && n.split('.').all(label)).then_some(n)
+}
+
+/// Addresses no name has a reason to resolve to; `inward_ok` is whether the link itself was
+/// already inside the network (then a private address is no surprise).
+fn judge(addrs: &[IpAddr], inward_ok: bool) -> std::result::Result<(), Reject> {
+    for a in addrs {
+        let bogus = match a {
+            IpAddr::V4(v) => v.is_unspecified() || v.is_multicast() || v.is_broadcast(),
+            IpAddr::V6(v) => v.is_unspecified() || v.is_multicast(),
+        };
+        if bogus {
+            return Err(Reject::Bogus);
+        }
+        if !inward_ok && crate::http::is_local_ip(*a) {
+            return Err(Reject::Inward);
+        }
+    }
+    Ok(())
+}
+
 impl Resolver {
     pub fn new(on: bool) -> Arc<Self> {
         Arc::new(Self {
             on: AtomicBool::new(on),
-            cache: Mutex::new(HashMap::new()),
-            broken: Mutex::new(HashMap::new()),
-            policy: Mutex::new(None),
-            interfaces: Mutex::new(None),
-            servers: Mutex::new(None),
-            policy_override: Mutex::new(None),
+            networks: AtomicUsize::new(1),
+            silence: Mutex::new(HashMap::new()),
+            ask_override: Mutex::new(None),
             system_override: Mutex::new(None),
             counts: Counts::default(),
         })
@@ -109,16 +141,17 @@ impl Resolver {
     /// The switch in Setup.
     pub fn set_on(&self, on: bool) {
         self.on.store(on, Ordering::Relaxed);
-        if !on {
-            self.cache.lock().unwrap().clear();
-        }
     }
 
-    /// For tests: ask these servers (unpinned) whatever interface is asked about, with this policy.
+    /// How many networks downloads use at the moment; the per-network question is for two or more.
+    pub fn set_networks_in_use(&self, n: usize) {
+        self.networks.store(n, Ordering::Relaxed);
+    }
+
+    /// For tests: answer the question through an interface with this function.
     #[doc(hidden)]
-    pub fn with_servers(self: &Arc<Self>, servers: Vec<SocketAddr>, policy: policy::Policy) -> Arc<Self> {
-        *self.servers.lock().unwrap() = Some(servers);
-        *self.policy_override.lock().unwrap() = Some(policy);
+    pub fn with_asker(self: &Arc<Self>, f: AskStub) -> Arc<Self> {
+        *self.ask_override.lock().unwrap() = Some(f);
         self.clone()
     }
 
@@ -129,50 +162,44 @@ impl Resolver {
         self.clone()
     }
 
-    fn policy(&self) -> Arc<policy::Policy> {
-        if let Some(p) = self.policy_override.lock().unwrap().clone() {
-            return Arc::new(p);
+    fn asker(&self) -> Option<AskStub> {
+        if let Some(f) = self.ask_override.lock().unwrap().clone() {
+            return Some(f);
         }
-        let mut slot = self.policy.lock().unwrap();
-        if let Some((at, p)) = slot.as_ref()
-            && at.elapsed() < POLICY_FOR
-        {
-            return p.clone();
-        }
-        let p = Arc::new(policy::read());
-        *slot = Some((Instant::now(), p.clone()));
-        p
+        os::CAN_ASK.then(|| -> AskStub { Arc::new(os::ask) })
     }
 
-    /// The DNS servers the system lists for the interface, those that can be reached through it.
-    fn servers_for(&self, bind: &BindSpec) -> Vec<SocketAddr> {
-        if let Some(s) = self.servers.lock().unwrap().clone() {
-            return s;
+    fn aside(&self, index: u32) -> bool {
+        self.silence
+            .lock()
+            .unwrap()
+            .get(&index)
+            .and_then(|s| s.aside_until)
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    /// A question was answered, or not at all.
+    fn note(&self, index: u32, answered: bool) {
+        let mut all = self.silence.lock().unwrap();
+        let s = all.entry(index).or_default();
+        if answered {
+            *s = Silence::default();
+        } else {
+            s.in_a_row += 1;
+            if s.in_a_row >= SEVERAL {
+                s.aside_until = Some(Instant::now() + ASIDE_FOR);
+                s.in_a_row = 0;
+            }
         }
-        let mut slot = self.interfaces.lock().unwrap();
-        if slot.as_ref().is_none_or(|(at, _)| at.elapsed() >= INTERFACES_FOR) {
-            *slot = Some((Instant::now(), confluo_net::list_interfaces().unwrap_or_default()));
+    }
+
+    fn network_answer(&self, found: Found, port: u16) -> Resolved {
+        self.counts.network.fetch_add(1, Ordering::Relaxed);
+        Resolved {
+            addrs: found.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
+            ech: found.ech,
+            via: Via::Network,
         }
-        let list = &slot.as_ref().unwrap().1;
-        let Some(iface) = list.iter().find(|i| i.index == bind.index) else { return Vec::new() };
-        iface
-            .dns
-            .iter()
-            .filter(|ip| match ip {
-                // Servers on this computer cannot be reached through an interface; a link-local
-                // IPv6 server needs a scope this does not carry.
-                IpAddr::V4(v) => !v.is_loopback() && !v.is_unspecified() && !v.is_multicast(),
-                IpAddr::V6(v) => {
-                    !v.is_loopback()
-                        && !v.is_unspecified()
-                        && !v.is_multicast()
-                        && (v.segments()[0] & 0xffc0) != 0xfe80
-                }
-            })
-            .filter(|ip| bind.supports(&SocketAddr::new(**ip, 53)))
-            .take(2)
-            .map(|ip| SocketAddr::new(*ip, 53))
-            .collect()
     }
 
     /// Resolves `host`. `bind` is the interface the connection will leave through; `None` (the
@@ -202,25 +229,42 @@ impl Resolver {
         if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
             return system("an address").await;
         }
-        let Some(name) = wire::clean_name(host) else { return system("odd name").await };
-        if self.policy().system_only(&name) {
+        let Some(name) = clean_name(host) else { return system("odd name").await };
+        // Names the system answers from its own kind of source (single labels, .local and the
+        // endings of home and company names) are the system's, whatever Windows would do.
+        if crate::http::is_local_name(&name) || name.ends_with(".arpa") {
             return system("the system answers it from its own sources").await;
         }
-        if self.broken.lock().unwrap().get(&bind.index).is_some_and(|at| at.elapsed() < BROKEN_FOR) {
-            return system("this network's servers failed a moment ago").await;
+        let several = self.networks.load(Ordering::Relaxed) >= 2;
+        if !several && !want_ech {
+            return system("one network in use").await;
         }
-        let servers = self.servers_for(bind);
-        if servers.is_empty() {
-            return system("the network lists no server").await;
+        let Some(asker) = self.asker() else {
+            return system("this system cannot ask through a network").await;
+        };
+        if self.aside(bind.index) {
+            return system("this network gave no answer a moment ago").await;
         }
-        let key = (bind.index, name.clone(), want_ech);
-        if let Some(c) = self.cache.lock().unwrap().get(&key).filter(|c| c.until > Instant::now()) {
-            self.counts.network.fetch_add(1, Ordering::Relaxed);
-            return Ok(Resolved {
-                addrs: c.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
-                ech: c.ech.clone(),
-                via: Via::Network,
-            });
+        // With one network the system answers for the addresses; only the HTTPS record is asked.
+        let types: Vec<u16> = match (several, want_ech) {
+            (true, true) => vec![TYPE_A, TYPE_AAAA, TYPE_HTTPS],
+            (true, false) => vec![TYPE_A, TYPE_AAAA],
+            (false, _) => vec![TYPE_HTTPS],
+        };
+        let index = bind.index;
+        let ask = self.ask(asker, index, &name, &types, started_local);
+        tokio::pin!(ask);
+        if !several {
+            let (sys, asked) = tokio::join!(system("one network in use"), &mut ask);
+            let mut sys = sys?;
+            match asked {
+                Ok(found) => {
+                    self.note(index, true);
+                    sys.ech = found.ech;
+                }
+                Err(why) => self.note(index, answered(why)),
+            }
+            return Ok(sys);
         }
         let early = tokio::sync::Notify::new();
         let fallback = async {
@@ -228,170 +272,105 @@ impl Resolver {
                 () = tokio::time::sleep(FALLBACK_AFTER) => {}
                 () = early.notified() => {}
             }
-            system("this network's server did not answer in time").await
+            system("this network did not answer in time").await
         };
         tokio::pin!(fallback);
-        let ask = self.ask(bind, &servers, &name, started_local, want_ech);
-        tokio::pin!(ask);
-        let found = tokio::select! {
+        tokio::select! {
             biased;
             r = &mut ask => match r {
-                Ok(found) => Some(found),
+                Ok(found) => {
+                    self.note(index, true);
+                    Ok(self.network_answer(found, port))
+                }
                 Err(why) => {
-                    // A server that answered (the name is unknown to it, or the answer was one to
-                    // distrust) is not down; one that did not, or failed, is left alone for a while.
-                    if !matches!(
-                        why,
-                        wire::Reject::Empty | wire::Reject::NoSuchName | wire::Reject::Inward | wire::Reject::Bogus
-                    ) {
-                        self.broken.lock().unwrap().insert(bind.index, Instant::now());
-                    }
+                    self.note(index, answered(why));
                     early.notify_one();
-                    return fallback.await.map(|mut r| {
+                    fallback.await.map(|mut r| {
                         if let Via::System(_) = r.via {
                             r.via = Via::System(why.words());
                         }
                         r
-                    });
+                    })
                 }
             },
-            r = &mut fallback => {
-                return match r {
-                    // The system answered while the network's server had not: it is left alone for a
-                    // while, so the next names do not each wait for it.
-                    Ok(r) => {
-                        self.broken.lock().unwrap().insert(bind.index, Instant::now());
-                        Ok(r)
+            r = &mut fallback => match r {
+                // The system answered while the network had not: that counts as one silence.
+                Ok(r) => {
+                    self.note(index, false);
+                    Ok(r)
+                }
+                // The system has no answer either: the network may still have one.
+                Err(e) => match ask.await {
+                    Ok(found) => {
+                        self.note(index, true);
+                        Ok(self.network_answer(found, port))
                     }
-                    // The system has no answer either: the network's server may still have one.
-                    Err(e) => match ask.await {
-                        Ok(found) => Ok(self.keep(&key, port, found)),
-                        Err(_) => Err(e),
-                    },
-                };
-            }
-        };
-        Ok(self.keep(&key, port, found.unwrap()))
-    }
-
-    fn keep(&self, key: &(u32, String, bool), port: u16, found: wire::Found) -> Resolved {
-        self.counts.network.fetch_add(1, Ordering::Relaxed);
-        let mut cache = self.cache.lock().unwrap();
-        if cache.len() >= MAX_CACHED {
-            let now = Instant::now();
-            cache.retain(|_, c| c.until > now);
-            if cache.len() >= MAX_CACHED {
-                cache.clear();
-            }
-        }
-        cache.insert(
-            key.clone(),
-            Cached { addrs: found.addrs.clone(), ech: found.ech.clone(), until: Instant::now() + found.ttl },
-        );
-        Resolved {
-            addrs: found.addrs.iter().map(|ip| SocketAddr::new(*ip, port)).collect(),
-            ech: found.ech,
-            via: Via::Network,
+                    Err(_) => Err(e),
+                },
+            },
         }
     }
 
-    /// Asks the network's servers for the name's addresses (and its HTTPS record when wanted).
+    /// Asks through the interface for the name's addresses (and its HTTPS record when wanted).
     async fn ask(
         &self,
-        bind: &BindSpec,
-        servers: &[SocketAddr],
+        asker: AskStub,
+        index: u32,
         name: &str,
+        types: &[u16],
         started_local: bool,
-        want_ech: bool,
-    ) -> std::result::Result<wire::Found, wire::Reject> {
-        let pinned = self.servers.lock().unwrap().is_none();
-        let bind = pinned.then_some(bind);
-        let mut types = vec![wire::TYPE_A, wire::TYPE_AAAA];
-        if want_ech {
-            types.push(wire::TYPE_HTTPS);
-        }
-        let jobs = types.iter().map(|t| self.ask_one(bind, servers, name, *t, started_local));
-        let results = tokio::time::timeout(ASK_FOR, futures_join(jobs))
-            .await
-            .map_err(|_| wire::Reject::NotOurAnswer)?;
+    ) -> std::result::Result<Found, Reject> {
+        let jobs = types.iter().map(|t| {
+            let (asker, name, t) = (asker.clone(), name.to_owned(), *t);
+            async move {
+                tokio::task::spawn_blocking(move || asker(index, &name, t))
+                    .await
+                    .unwrap_or(Err(Reject::Failed))
+            }
+        });
+        let results =
+            tokio::time::timeout(ASK_FOR, futures_join(jobs)).await.map_err(|_| Reject::NotAnswered)?;
         let mut addrs: Vec<IpAddr> = Vec::new();
-        let (mut ech, mut ttl, mut last): (Option<Vec<u8>>, Option<Duration>, Option<wire::Reject>) =
-            (None, None, None);
+        let (mut ech, mut last): (Option<Vec<u8>>, Option<Reject>) = (None, None);
         for (t, r) in types.iter().zip(results) {
             match r {
                 Ok(f) => {
-                    ttl = Some(ttl.map_or(f.ttl, |x| x.min(f.ttl)));
                     addrs.extend(f.addrs);
-                    if *t == wire::TYPE_HTTPS {
+                    if *t == TYPE_HTTPS {
                         ech = f.ech;
                     }
                 }
                 // A name with no AAAA is normal; an HTTPS record is optional.
-                Err(wire::Reject::Empty) => {}
-                // The HTTPS record is optional: a failure of its question changes nothing.
-                Err(_) if *t == wire::TYPE_HTTPS => {}
+                Err(Reject::Empty) => {}
+                Err(_) if *t == TYPE_HTTPS => {}
                 Err(e) => last = Some(e),
             }
         }
-        // One family refused as inward or bogus spoils the whole answer.
-        if let Some(e @ (wire::Reject::Inward | wire::Reject::Bogus)) = last {
-            return Err(e);
+        if addrs.len() > os::MAX_ADDRS {
+            return Err(Reject::TooMany);
         }
+        if types == [TYPE_HTTPS] {
+            return if ech.is_some() { Ok(Found { addrs, ech }) } else { Err(last.unwrap_or(Reject::Empty)) };
+        }
+        // One family refused as inward or bogus spoils the whole answer.
+        judge(&addrs, started_local)?;
         if addrs.is_empty() {
-            return Err(last.unwrap_or(wire::Reject::Empty));
+            return Err(last.unwrap_or(Reject::Empty));
         }
         // The A answer is what a connection can always use: a failure of the AAAA question alone
         // does not throw it away.
-        Ok(wire::Found { addrs, ech, ttl: ttl.unwrap_or(Duration::from_secs(30)) })
+        Ok(Found { addrs, ech })
     }
+}
 
-    async fn ask_one(
-        &self,
-        bind: Option<&BindSpec>,
-        servers: &[SocketAddr],
-        name: &str,
-        qtype: u16,
-        started_local: bool,
-    ) -> std::result::Result<wire::Found, wire::Reject> {
-        let mut id = [0u8; 2];
-        rustls::crypto::aws_lc_rs::default_provider()
-            .secure_random
-            .fill(&mut id)
-            .map_err(|_| wire::Reject::Malformed)?;
-        let q = wire::query(name, qtype, u16::from_be_bytes(id)).ok_or(wire::Reject::Malformed)?;
-        let mut last = wire::Reject::NotOurAnswer;
-        for (n, server) in servers.iter().enumerate() {
-            // The second server is only tried after the first failed or was slow.
-            let wait = if n == 0 { Duration::from_millis(350) } else { Duration::from_millis(300) };
-            let got =
-                confluo_net::udp_exchange(bind, *server, &q.bytes, wait, |r| wire::is_reply_to(&q, r)).await;
-            match got {
-                Ok(reply) => match wire::read(&q, &reply, started_local) {
-                    Ok(found) => return Ok(found),
-                    Err(e) => {
-                        // An answer that says the name does not exist is the server's whole answer.
-                        if matches!(
-                            e,
-                            wire::Reject::NoSuchName
-                                | wire::Reject::Empty
-                                | wire::Reject::Inward
-                                | wire::Reject::Bogus
-                        ) {
-                            return Err(e);
-                        }
-                        last = e;
-                    }
-                },
-                Err(_) => last = wire::Reject::NotOurAnswer,
-            }
-        }
-        Err(last)
-    }
+/// Whether a refusal still means that the network answered (a name it does not know, an answer to
+/// distrust): such a network is not silent.
+fn answered(why: Reject) -> bool {
+    matches!(why, Reject::Empty | Reject::NoSuchName | Reject::Inward | Reject::Bogus)
 }
 
 /// Runs the futures together and returns their results in order.
 async fn futures_join<F: std::future::Future>(jobs: impl Iterator<Item = F>) -> Vec<F::Output> {
-    // The jobs borrow the resolver, so they are polled here rather than spawned.
     let mut pinned: Vec<std::pin::Pin<Box<F>>> = jobs.map(Box::pin).collect();
     let mut out: Vec<Option<F::Output>> = pinned.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {

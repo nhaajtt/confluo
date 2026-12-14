@@ -1,335 +1,287 @@
-//! Each network speaks for itself: names asked of a network's own server, and every case where
-//! the system resolver answers instead. The servers here are made up, on this computer.
+//! Each network speaks for itself: names asked through the network a connection leaves through,
+//! and every case where the system resolver answers instead. Windows' own question is replaced
+//! by a made-up one that answers per interface; the last test asks Windows for real.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluo_engine::dns::policy::Policy;
-use confluo_engine::dns::{Resolved, Resolver, Via};
+use confluo_engine::dns::os::{ech_list, https_rdata};
+use confluo_engine::dns::{Found, Reject, Resolved, Resolver, SEVERAL, TYPE_A, TYPE_AAAA, TYPE_HTTPS, Via};
 use confluo_net::BindSpec;
-use tokio::net::UdpSocket;
 
-const PUBLIC: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 const SYSTEM_SAYS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 9);
 
-fn bind() -> BindSpec {
-    BindSpec { index: 7, name: "test0".into(), v4: Some(Ipv4Addr::LOCALHOST), v6: None }
+fn bind(index: u32) -> BindSpec {
+    BindSpec { index, name: format!("net{index}"), v4: Some(Ipv4Addr::LOCALHOST), v6: None }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Mode {
-    Good,
-    GoodWithV6,
-    Silent,
-    ServFail,
-    Refused,
-    NxDomain,
-    NoData,
-    Truncated,
-    WrongId,
-    Garbage,
-    OtherQuestion,
-    Inward,
-    Slow,
-    Flood,
-    Https,
+/// A made-up network world: what each interface answers, and what was asked.
+#[derive(Clone)]
+struct World {
+    asked: Arc<Mutex<Vec<(u32, String, u16)>>>,
+    count: Arc<AtomicUsize>,
 }
 
-struct Fake {
-    addr: SocketAddr,
-    asked: Arc<AtomicUsize>,
-    names: Arc<Mutex<Vec<String>>>,
-    task: tokio::task::JoinHandle<()>,
+fn world(
+    answer: impl Fn(u32, &str, u16) -> Result<Found, Reject> + Send + Sync + 'static,
+) -> (Arc<Resolver>, World) {
+    let w = World { asked: Arc::default(), count: Arc::default() };
+    let w2 = w.clone();
+    let r = Resolver::new(true)
+        .with_asker(Arc::new(move |i, n, t| {
+            w2.count.fetch_add(1, Ordering::SeqCst);
+            w2.asked.lock().unwrap().push((i, n.to_owned(), t));
+            answer(i, n, t)
+        }))
+        .with_system(Arc::new(|_, port| Ok(vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), port)])));
+    (r, w)
 }
 
-impl Drop for Fake {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+fn one(ip: [u8; 4]) -> Found {
+    Found { addrs: vec![IpAddr::V4(Ipv4Addr::from(ip))], ech: None }
 }
 
-fn question_end(q: &[u8]) -> usize {
-    let mut i = 12;
-    while q[i] != 0 {
-        i += 1 + q[i] as usize;
-    }
-    i + 5
-}
-
-fn name_of(q: &[u8]) -> String {
-    let mut i = 12;
-    let mut parts = Vec::new();
-    while q[i] != 0 {
-        parts.push(String::from_utf8_lossy(&q[i + 1..i + 1 + q[i] as usize]).into_owned());
-        i += 1 + q[i] as usize;
-    }
-    parts.join(".")
-}
-
-fn record(owner: &[u8], rtype: u16, rdata: &[u8]) -> Vec<u8> {
-    let mut r = owner.to_vec();
-    r.extend_from_slice(&rtype.to_be_bytes());
-    r.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
-    r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    r.extend_from_slice(rdata);
-    r
-}
-
-fn reply(q: &[u8], rcode: u8, flags2: u8, records: &[Vec<u8>]) -> Vec<u8> {
-    let end = question_end(q);
-    let mut m = q[..end].to_vec();
-    m[2] = 0x81 | flags2;
-    m[3] = 0x80 | rcode;
-    m[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
-    m[10..12].copy_from_slice(&[0, 0]);
-    for r in records {
-        m.extend_from_slice(r);
-    }
-    m
-}
-
-async fn fake(mode: Mode) -> Fake {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    let names = Arc::new(Mutex::new(Vec::new()));
-    let (a2, n2) = (asked.clone(), names.clone());
-    let task = tokio::spawn(async move {
-        let mut buf = [0u8; 1500];
-        loop {
-            let Ok((n, from)) = socket.recv_from(&mut buf).await else { return };
-            let q = buf[..n].to_vec();
-            a2.fetch_add(1, Ordering::SeqCst);
-            n2.lock().unwrap().push(name_of(&q));
-            let qtype = u16::from_be_bytes([q[question_end(&q) - 4], q[question_end(&q) - 3]]);
-            let owner = &q[12..question_end(&q) - 4];
-            let a = |ip: Ipv4Addr| record(owner, 1, &ip.octets());
-            let out: Option<Vec<u8>> = match (mode, qtype) {
-                (Mode::Silent, _) => None,
-                (Mode::ServFail, _) => Some(reply(&q, 2, 0, &[])),
-                (Mode::Refused, _) => Some(reply(&q, 5, 0, &[])),
-                (Mode::NxDomain, _) => Some(reply(&q, 3, 0, &[])),
-                (Mode::NoData, _) => Some(reply(&q, 0, 0, &[])),
-                (Mode::Truncated, _) => Some(reply(&q, 0, 2, &[a(PUBLIC)])),
-                (Mode::WrongId, _) => {
-                    let mut m = reply(&q, 0, 0, &[a(PUBLIC)]);
-                    m[0] ^= 0xff;
-                    Some(m)
-                }
-                (Mode::Garbage, _) => Some(vec![0xde, 0xad, 0xbe, 0xef, 1, 2, 3]),
-                (Mode::OtherQuestion, _) => {
-                    // An answer with our id, for another name.
-                    let other = crate_query("other.example.test", qtype, u16::from_be_bytes([q[0], q[1]]));
-                    Some(reply(&other, 0, 0, &[a(PUBLIC)]))
-                }
-                (Mode::Inward, 1) => Some(reply(&q, 0, 0, &[a(Ipv4Addr::new(192, 168, 0, 1))])),
-                (Mode::Slow, 1) => {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    Some(reply(&q, 0, 0, &[a(PUBLIC)]))
-                }
-                (Mode::Flood, 1) => Some(reply(
-                    &q,
-                    0,
-                    0,
-                    &(0..200).map(|i| a(Ipv4Addr::new(203, 0, 113, i as u8))).collect::<Vec<_>>(),
-                )),
-                (Mode::Https, 65) => {
-                    let mut rd = vec![0, 1, 0]; // priority 1, target "."
-                    rd.extend_from_slice(&[0, 5, 0, 6, 0, 4, 1, 2, 3, 4]); // ech: a list of 4 bytes
-                    Some(reply(&q, 0, 0, &[record(owner, 65, &rd)]))
-                }
-                (Mode::GoodWithV6, 28) => Some(reply(
-                    &q,
-                    0,
-                    0,
-                    &[record(owner, 28, &std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7).octets())],
-                )),
-                (Mode::Good | Mode::GoodWithV6 | Mode::Https, 1) => Some(reply(&q, 0, 0, &[a(PUBLIC)])),
-                // A question the mode has no answer for (AAAA, HTTPS): nothing there.
-                _ => Some(reply(&q, 0, 0, &[])),
-            };
-            if let Some(m) = out {
-                let _ = socket.send_to(&m, from).await;
-            }
-        }
-    });
-    Fake { addr, asked, names, task }
-}
-
-fn crate_query(name: &str, qtype: u16, id: u16) -> Vec<u8> {
-    confluo_engine::dns::wire::query(name, qtype, id).unwrap().bytes
-}
-
-fn resolver(f: &Fake, hosts: &str) -> Arc<Resolver> {
-    Resolver::new(true)
-        .with_servers(vec![f.addr], Policy::from_parts(hosts, &[], &[], false))
-        .with_system(Arc::new(|_, port| Ok(vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), port)])))
-}
-
-async fn ask(r: &Resolver, name: &str, local: bool, ech: bool) -> (Resolved, Duration) {
+async fn ask(r: &Resolver, index: u32, name: &str, local: bool, ech: bool) -> (Resolved, Duration) {
     let t = Instant::now();
-    let got = r.resolve(Some(&bind()), name, 443, local, ech).await.expect("a name always resolves here");
+    let got =
+        r.resolve(Some(&bind(index)), name, 443, local, ech).await.expect("a name always resolves here");
     (got, t.elapsed())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_name_is_asked_of_the_networks_own_server_and_remembered() {
-    let f = fake(Mode::GoodWithV6).await;
-    let r = resolver(&f, "");
-    let (got, took) = ask(&r, "Files.Example.test", false, false).await;
-    assert_eq!(got.via, Via::Network);
-    assert!(got.addrs.contains(&SocketAddr::new(IpAddr::V4(PUBLIC), 443)), "{got:?}");
-    assert!(got.addrs.iter().any(|a| a.is_ipv6()), "both families are asked: {got:?}");
-    assert!(took < Duration::from_millis(140), "{took:?}");
-    let asked = f.asked.load(Ordering::SeqCst);
-    assert_eq!(asked, 2);
-    assert!(f.names.lock().unwrap().iter().all(|n| n == "files.example.test"));
-    let (again, _) = ask(&r, "files.example.test", false, false).await;
-    assert_eq!(again.via, Via::Network);
-    assert_eq!(f.asked.load(Ordering::SeqCst), asked, "the second time came from the memory");
+async fn two_networks_get_each_their_own_answer() {
+    let (r, w) =
+        world(|i, _, t| if t == TYPE_A { Ok(one([203, 0, 113, i as u8])) } else { Err(Reject::Empty) });
+    r.set_networks_in_use(2);
+    let (a, _) = ask(&r, 7, "Files.Example.test", false, false).await;
+    let (b, _) = ask(&r, 9, "files.example.test", false, false).await;
+    assert_eq!((a.via, b.via), (Via::Network, Via::Network));
+    assert_eq!(a.addrs, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 443)]);
+    assert_eq!(b.addrs, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 443)]);
+    let asked = w.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(_, n, _)| n == "files.example.test"));
+    assert!(
+        asked.iter().any(|(i, _, t)| (*i, *t) == (7, TYPE_AAAA)) && asked.iter().any(|(i, _, _)| *i == 9)
+    );
     assert_eq!(r.counts.system.load(Ordering::SeqCst), 0, "the system was not asked at all");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_https_record_brings_its_ech_keys_only_when_asked_for() {
-    let f = fake(Mode::Https).await;
-    let r = resolver(&f, "");
-    let (plain, _) = ask(&r, "ech.example.test", false, false).await;
+async fn with_one_network_nothing_is_asked_of_windows() {
+    let (r, w) = world(|_, _, _| Ok(one([203, 0, 113, 7])));
+    let (got, _) = ask(&r, 7, "files.example.test", false, false).await;
+    assert_eq!(got.via, Via::System("one network in use"));
+    assert_eq!(got.addrs, vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), 443)]);
+    assert_eq!(w.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_https_record_is_asked_alone_when_one_network_is_in_use() {
+    let (r, w) = world(|_, _, t| {
+        if t == TYPE_HTTPS {
+            Ok(Found { addrs: vec![], ech: Some(vec![0, 2, 9, 9]) })
+        } else {
+            Err(Reject::Failed)
+        }
+    });
+    let (plain, _) = ask(&r, 7, "ech.example.test", false, false).await;
     assert!(plain.ech.is_none());
-    let (with, _) = ask(&r, "ech.example.test", false, true).await;
-    assert_eq!(with.ech.as_deref(), Some(&[0u8, 4, 1, 2, 3, 4][..]));
-    assert_eq!(with.via, Via::Network);
-}
-
-/// Every doubt goes to the system, and soon: the made-up server misbehaves in each way and the
-/// answer is the system's, within the bound.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_doubt_falls_back_to_the_system_within_the_bound() {
-    let quick = [
-        Mode::ServFail,
-        Mode::Refused,
-        Mode::NxDomain,
-        Mode::NoData,
-        Mode::Truncated,
-        Mode::Garbage,
-        Mode::Inward,
-        Mode::Flood,
-    ];
-    for mode in quick {
-        let f = fake(mode).await;
-        let r = resolver(&f, "");
-        let (got, took) = ask(&r, "files.example.test", false, false).await;
-        assert!(matches!(got.via, Via::System(_)), "{mode:?}: {got:?}");
-        assert_eq!(got.addrs, vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), 443)], "{mode:?}");
-        assert!(took < Duration::from_millis(400), "{mode:?}: {took:?}");
-        assert_eq!(r.counts.system.load(Ordering::SeqCst), 1, "{mode:?}");
-    }
-    // A server that says nothing, one that answers for another id and one for another question:
-    // the system is asked after the short wait, and the answer is the system's.
-    for mode in [Mode::Silent, Mode::WrongId, Mode::OtherQuestion, Mode::Slow] {
-        let f = fake(mode).await;
-        let r = resolver(&f, "");
-        let (got, took) = ask(&r, "files.example.test", false, false).await;
-        assert!(matches!(got.via, Via::System(_)), "{mode:?}: {got:?}");
-        assert!(
-            took >= Duration::from_millis(100) && took < Duration::from_millis(500),
-            "{mode:?}: {took:?}"
-        );
-    }
-}
-
-/// A network whose server answers a public name with a private address (a captive page, a company
-/// that rewrites names, a poisoned answer): the answer is not followed by this resolver; the link
-/// that started inside the network may still have it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_private_answer_for_a_public_name_is_not_followed_unless_the_link_started_inside() {
-    let f = fake(Mode::Inward).await;
-    let r = resolver(&f, "");
-    let (got, _) = ask(&r, "files.example.test", false, false).await;
-    assert!(matches!(got.via, Via::System(_)));
-    let (local, _) = ask(&r, "files2.example.test", true, false).await;
-    assert_eq!(local.via, Via::Network);
-    assert_eq!(local.addrs[0].ip(), IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)));
+    let (got, _) = ask(&r, 7, "ech.example.test", false, true).await;
+    assert_eq!(got.ech.as_deref(), Some(&[0u8, 2, 9, 9][..]));
+    assert_eq!(got.addrs, vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), 443)], "addresses stay the system's");
+    let asked = w.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].2, TYPE_HTTPS);
+    // With two networks the HTTPS record comes with the addresses, through the same network.
+    r.set_networks_in_use(2);
+    let (both, _) = ask(&r, 9, "ech.example.test", false, true).await;
+    assert!(both.ech.is_some() || both.via != Via::Network, "{both:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn names_the_system_answers_from_other_sources_never_leave_for_the_networks_server() {
-    let f = fake(Mode::Good).await;
-    let policy = Policy::from_parts(
-        "10.1.1.1 build.example.test\n",
-        &["corp.example".to_string()],
-        &[".contoso.test".to_string()],
-        false,
-    );
-    let r = Resolver::new(true)
-        .with_servers(vec![f.addr], policy)
-        .with_system(Arc::new(|_, port| Ok(vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), port)])));
-    for name in [
-        "build.example.test",
-        "printer.local",
-        "nas",
-        "router.lan",
-        "wiki.corp.example",
-        "app.contoso.test",
-        "localhost",
-        "1.2.3.4",
-        "x.in-addr.arpa",
+async fn every_doubt_falls_back_to_the_system() {
+    for (why, mk) in [
+        ("failed", Reject::Failed),
+        ("silent", Reject::NotAnswered),
+        ("no such name", Reject::NoSuchName),
+        ("empty", Reject::Empty),
     ] {
-        let (got, _) = ask(&r, name, false, false).await;
+        let (r, _) = world(move |_, _, _| Err(mk));
+        r.set_networks_in_use(2);
+        let (got, took) = ask(&r, 7, "files.example.test", false, false).await;
+        assert!(matches!(got.via, Via::System(_)), "{why}: {got:?}");
+        assert_eq!(got.addrs, vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), 443)], "{why}");
+        assert!(took < Duration::from_millis(400), "{why}: {took:?}");
+    }
+    // A public name answered with an address inside the network is not followed ...
+    let (r, _) = world(|_, _, _| Ok(one([192, 168, 1, 77])));
+    r.set_networks_in_use(2);
+    let (got, _) = ask(&r, 7, "files.example.test", false, false).await;
+    assert!(matches!(got.via, Via::System(_)), "{got:?}");
+    // ... unless the link itself started inside, and an address no server should name never is.
+    let (got, _) = ask(&r, 7, "files.example.test", true, false).await;
+    assert_eq!(got.via, Via::Network);
+    let (r, _) = world(|_, _, _| Ok(one([0, 0, 0, 0])));
+    r.set_networks_in_use(2);
+    let (got, _) = ask(&r, 7, "files.example.test", true, false).await;
+    assert!(matches!(got.via, Via::System(_)), "{got:?}");
+    // More addresses than any real answer has.
+    let (r, _) = world(|_, _, _| {
+        Ok(Found { addrs: (1..=40).map(|i| IpAddr::V4(Ipv4Addr::new(203, 0, 113, i))).collect(), ech: None })
+    });
+    r.set_networks_in_use(2);
+    let (got, _) = ask(&r, 7, "files.example.test", false, false).await;
+    assert!(matches!(got.via, Via::System(_)), "{got:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_the_system_answers_from_its_own_sources_never_leave() {
+    let (r, w) = world(|_, _, _| Ok(one([203, 0, 113, 7])));
+    r.set_networks_in_use(2);
+    for name in ["nas", "printer.local", "router.lan", "1.0.0.127.in-addr.arpa", "bad_name!.example.test"] {
+        let (got, _) = ask(&r, 7, name, false, true).await;
         assert!(matches!(got.via, Via::System(_)), "{name}: {got:?}");
     }
-    assert_eq!(
-        f.asked.load(Ordering::SeqCst),
-        0,
-        "a name that is the system's own went to the network: {:?}",
-        f.names.lock().unwrap()
-    );
-    // A policy that could not be read for certain leaves everything to the system.
-    let unsure = Resolver::new(true)
-        .with_servers(vec![f.addr], Policy::from_parts("", &[], &[], true))
-        .with_system(Arc::new(|_, port| Ok(vec![SocketAddr::new(IpAddr::V4(SYSTEM_SAYS), port)])));
-    let (got, _) = ask(&unsure, "files.example.test", false, false).await;
+    assert_eq!(w.count.load(Ordering::SeqCst), 0);
+    // An address as the link wrote it, the system's own route and the off switch.
+    let (got, _) = ask(&r, 7, "203.0.113.5", false, false).await;
     assert!(matches!(got.via, Via::System(_)));
-    assert_eq!(f.asked.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_off_switch_and_the_system_route_mean_exactly_the_system() {
-    let f = fake(Mode::Good).await;
-    let r = resolver(&f, "");
-    r.set_on(false);
-    let (got, _) = ask(&r, "files.example.test", false, false).await;
-    assert!(matches!(got.via, Via::System(_)));
-    r.set_on(true);
-    // No network chosen (the system's own route): the system.
     let got = r.resolve(None, "files.example.test", 443, false, false).await.unwrap();
     assert!(matches!(got.via, Via::System(_)));
-    assert_eq!(f.asked.load(Ordering::SeqCst), 0);
+    r.set_on(false);
+    let (got, _) = ask(&r, 7, "files.example.test", false, false).await;
+    assert_eq!(got.via, Via::System("not used"));
+    assert_eq!(w.count.load(Ordering::SeqCst), 0);
 }
 
-/// A server that is down is asked once, then left alone for a while: names after the first do not
-/// each wait for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_server_that_failed_is_left_alone_for_a_while() {
-    let f = fake(Mode::Silent).await;
-    let r = resolver(&f, "");
-    let (_, first) = ask(&r, "a.example.test", false, false).await;
-    assert!(first >= Duration::from_millis(100));
-    let asked = f.asked.load(Ordering::SeqCst);
-    let (second, took) = ask(&r, "b.example.test", false, false).await;
-    assert!(matches!(second.via, Via::System(_)));
+async fn a_network_is_put_aside_only_after_several_silences_in_a_row() {
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let s2 = silent.clone();
+    let (r, w) = world(move |_, _, t| {
+        if s2.load(Ordering::SeqCst) {
+            Err(Reject::NotAnswered)
+        } else if t == TYPE_A {
+            Ok(one([203, 0, 113, 7]))
+        } else {
+            Err(Reject::Empty)
+        }
+    });
+    r.set_networks_in_use(2);
+    // Names that do not exist are answers: never counted, however many.
+    let (nx, nxw) = world(|_, _, _| Err(Reject::NoSuchName));
+    nx.set_networks_in_use(2);
+    for i in 0..10 {
+        ask(&nx, 7, &format!("gone{i}.example.test"), false, false).await;
+    }
+    assert_eq!(nxw.count.load(Ordering::SeqCst), 20, "every unreachable site still got its question");
+    // Two silences, then an answer: the count starts over.
+    for _ in 0..SEVERAL - 1 {
+        ask(&r, 7, "a.example.test", false, false).await;
+    }
+    silent.store(false, Ordering::SeqCst);
+    let (got, _) = ask(&r, 7, "a.example.test", false, false).await;
+    assert_eq!(got.via, Via::Network);
+    silent.store(true, Ordering::SeqCst);
+    for _ in 0..SEVERAL {
+        ask(&r, 7, "a.example.test", false, false).await;
+    }
+    let before = w.count.load(Ordering::SeqCst);
+    let (got, took) = ask(&r, 7, "a.example.test", false, false).await;
+    assert_eq!(got.via, Via::System("this network gave no answer a moment ago"));
     assert!(took < Duration::from_millis(50), "{took:?}");
-    assert_eq!(f.asked.load(Ordering::SeqCst), asked);
+    assert_eq!(w.count.load(Ordering::SeqCst), before, "nothing was asked of a network put aside");
+    // Another network is not affected.
+    silent.store(false, Ordering::SeqCst);
+    let (other, _) = ask(&r, 9, "a.example.test", false, false).await;
+    assert_eq!(other.via, Via::Network);
 }
 
-/// When the system answers first, its answer is used and nothing waits for the slow server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_network_server_never_holds_the_system_back() {
-    let f = fake(Mode::Slow).await;
-    let r = resolver(&f, "");
-    let (got, took) = ask(&r, "files.example.test", false, false).await;
+async fn a_slow_network_never_holds_the_system_back() {
+    let (r, _) = world(|_, _, _| {
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(one([203, 0, 113, 7]))
+    });
+    r.set_networks_in_use(2);
+    let (got, took) = ask(&r, 7, "files.example.test", false, false).await;
     assert!(matches!(got.via, Via::System(_)), "{got:?}");
     assert!(took < Duration::from_millis(400), "{took:?}");
+}
+
+#[test]
+fn an_ech_value_keeps_or_gets_its_length() {
+    assert_eq!(ech_list(&[0, 3, 1, 2, 3]), vec![0, 3, 1, 2, 3]);
+    assert_eq!(ech_list(&[1, 2, 3]), vec![0, 3, 1, 2, 3]);
+    assert_eq!(ech_list(&[]), vec![0, 0]);
+    assert_eq!(ech_list(&[0, 9, 1]), vec![0, 3, 0, 9, 1]);
+}
+
+#[test]
+fn an_https_record_is_read_as_it_is_on_the_wire() {
+    // What Windows 11 handed over for crypto.cloudflare.com (the key shortened): priority 1, no
+    // target, alpn h2, an IPv4 hint, a 7-byte configuration list.
+    let rr: Vec<u8> = vec![
+        0, 1, 0, 0, 1, 0, 3, 2, 0x68, 0x32, 0, 4, 0, 4, 1, 1, 1, 1, 0, 5, 0, 9, 0, 7, 1, 2, 3, 4, 5, 6, 7,
+    ];
+    assert_eq!(https_rdata(&rr, "crypto.cloudflare.com"), Some((1, vec![0, 7, 1, 2, 3, 4, 5, 6, 7])));
+    // An alias (priority 0), another target, a cut-off record and a length that lies give nothing.
+    let mut alias = rr.clone();
+    alias[1] = 0;
+    assert_eq!(https_rdata(&alias, "crypto.cloudflare.com"), None);
+    let mut other = vec![0, 1, 3, b'a', b'b', b'c', 0];
+    other.extend_from_slice(&rr[3..]);
+    assert_eq!(https_rdata(&other, "crypto.cloudflare.com"), None);
+    assert_eq!(https_rdata(&other, "abc"), Some((1, vec![0, 7, 1, 2, 3, 4, 5, 6, 7])));
+    for cut in 0..rr.len() - 1 {
+        assert!(https_rdata(&rr[..cut], "crypto.cloudflare.com").is_none(), "cut at {cut}");
+    }
+    let mut lie = rr.clone();
+    lie[19] = 0xff;
+    assert_eq!(https_rdata(&lie, "x"), None);
+}
+
+/// Windows asked for real: the index of the interface decides who is asked. An interface with no
+/// DNS server of its own gets no answer for a name another interface answers, and the answer
+/// never comes by another route. Needs a network with a DNS server and the Internet, so a PC
+/// without either passes without proving anything.
+#[cfg(windows)]
+#[test]
+fn windows_asks_through_the_interface_it_is_given() {
+    use confluo_engine::dns::os::ask;
+    let Ok(list) = confluo_net::list_interfaces() else { return };
+    let without = list.iter().find(|i| i.usable() && i.dns.is_empty() && i.index != 1);
+    let working = list
+        .iter()
+        .filter(|i| i.usable() && !i.dns.is_empty())
+        .find_map(|i| ask(i.index, "example.com", TYPE_A).ok().map(|f| (i, f)));
+    let (Some(without), Some((with, good))) = (without, working) else { return };
+    assert!(!good.addrs.is_empty());
+    let none = ask(without.index, "example.com", TYPE_A);
+    eprintln!(
+        "through {} (index {}): {:?}; through {} (index {}): {:?}",
+        with.name, with.index, good.addrs, without.name, without.index, none
+    );
+    assert!(none.is_err(), "an interface without a server answered through another: {none:?}");
+}
+
+/// The HTTPS record of a site that publishes Encrypted ClientHello keys, read from what Windows
+/// returns. Needs the Internet; without it the test passes without proving anything.
+#[cfg(windows)]
+#[test]
+fn windows_hands_over_the_ech_keys_of_a_site_that_publishes_them() {
+    use confluo_engine::dns::os::ask;
+    let Ok(list) = confluo_net::list_interfaces() else { return };
+    let Some(got) = list.iter().filter(|i| i.usable() && !i.dns.is_empty()).find_map(|i| {
+        let r = ask(i.index, "crypto.cloudflare.com", TYPE_HTTPS);
+        eprintln!("https record through {}: {r:?}", i.index);
+        r.ok()
+    }) else {
+        return;
+    };
+    let ech = got.ech.expect("the record of this name carries keys");
+    eprintln!("ech list of {} bytes: {:02x?}", ech.len(), &ech[..ech.len().min(12)]);
+    assert!(ech.len() > 8 && usize::from(u16::from_be_bytes([ech[0], ech[1]])) == ech.len() - 2);
 }

@@ -114,15 +114,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "dns_answer"
-path = "fuzz_targets/dns_answer.rs"
+name = "signer_names"
+path = "fuzz_targets/signer_names.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "signer_names"
-path = "fuzz_targets/signer_names.rs"
+name = "https_record"
+path = "fuzz_targets/https_record.rs"
 test = false
 doc = false
 bench = false

@@ -319,45 +319,51 @@ never passed.
 
 ### Which DNS server is asked
 
-When a connection leaves through one chosen network (not "the system's own route"), the name of the
-site is asked of the DNS servers that your system lists for that network (the ones DHCP or the VPN
-gave it), through that network: a UDP question from a random port with a random id, over that
-network's adapter, so each network finds the server nearest to it. Nothing new is asked: no server
-that your system does not already list, none built into Confluo. Setup: "Ask each network's own DNS
-servers" (on by default); off, every name goes to the system's resolver, exactly as before.
+With two or more networks in use, Windows is asked for a site's address through the network the
+connection leaves through (`DnsQueryEx` with that adapter's index), so each network can find the
+server nearest to it. Confluo sends no DNS question of its own: Windows asks, and does what it does
+for every program, so encrypted DNS (set for a network or for a server), a VPN's resolver, a
+filter program, the Name Resolution Policy Table, the hosts file and Windows' cache all keep
+working. Nothing is asked that the system does not already list for that network. Setup: "Ask
+each network's own DNS servers" (on by default); off, every name goes to the system's resolver,
+exactly as before.
 
-- The system resolver answers instead, at once, for anything that is not a clean answer: no answer,
-  SERVFAIL, REFUSED, "no such name", an answer that was cut off, one for another id or another
-  question, one with more records than a real answer has, or a public name answered with an address
-  inside the network (private, loopback, link-local, shared 100.64.0.0/10; judged like a redirect to
-  such an address, unless the link itself started inside). The system resolver is also asked when
-  the network's server has not answered after 150 ms, and whichever answers first is used; a
-  server that was slower is left alone for a minute.
-- These names are always the system's: those in the hosts file, `.local`, `.lan` and the other
-  endings of home and company names, names of one label, the search suffixes of the computer and its
-  connections, and every namespace of the Windows Name Resolution Policy Table (the rules in
-  `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig` and
-  `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`, read every thirty
-  seconds). If a rule cannot be read for certain, or any of these cannot, every name is the
-  system's.
-- With a proxy, no name of the link is looked up here at all; the proxy resolves it.
-- An answer is read by the `simple-dns` crate and then checked against the question: the id, the one
-  question, owners that belong to the name or its alias chain (at most eight), at most 48 records
-  per section, at most 16 addresses, an answer of at most 1500 bytes, a lifetime of ten seconds to an
-  hour. A fuzz target (`fuzz/fuzz_targets/dns_answer.rs`) feeds it garbage.
+- With one network in use nothing changes: the system resolver answers (the HTTPS record for
+  Encrypted ClientHello is asked of Windows through that network, see below). On systems other
+  than Windows the system resolver always answers.
+- The system resolver answers instead, at once, for anything that is not a clean answer: no
+  answer, a failure, "no such name", an address no server should name, more addresses than any
+  real answer has, or a public name answered with an address inside the network (private,
+  loopback, link-local, shared 100.64.0.0/10; judged like a redirect to such an address, unless
+  the link itself started inside). It is also asked when the network has not answered after
+  150 ms, and whichever answers first is used. A network is left alone for a minute only after
+  three questions in a row got no answer at all; a name that does not exist is an answer, so
+  unreachable sites do not count.
+- Names of one label, `.local`, `.lan` and the other endings of home and company names are always
+  the system's. With a proxy, no name of the link is looked up here at all; the proxy resolves it.
 - What is asked: the name (A and AAAA) and, for an https link, its HTTPS record (type 65, RFC 9460)
-  to find the server's Encrypted ClientHello keys. DNS over HTTPS to a server you pick is not
-  built.
+  to find the server's Encrypted ClientHello keys. DNS over HTTPS of Confluo's own is not built;
+  Windows offers it and Confluo obeys it.
+- Gain: not measured. The test PC has one real network, so there is no number for how much time
+  asking through each of two networks saves. What was shown is the mechanism: the same name asked
+  through three adapters of the test PC gave an answer through the one with a DNS server, a timeout
+  through an adapter without one, and an error through a disconnected one (test
+  `windows_asks_through_the_interface_it_is_given`, and the per-network tests in
+  `crates/confluo-engine/tests/dns.rs`). Encrypted DNS being obeyed rests on Windows' documented
+  behaviour; it was not tried with an encrypted server on this PC.
 
 ### Encrypted ClientHello
 
 When the HTTPS record of a server carries ECH keys (RFC 9849), Confluo gives them to rustls (the TLS
-library it uses), and the name of the server travels inside the encrypted part of the hello. This
-only happens through the per-network resolver (so not behind a proxy, and not with the setting
-off), only for the first handshake of a connection: if it fails for any reason, the connection is
-made again without it, so a download that works without ECH still works. "GREASE" (an ECH extension
-sent to servers that published none) is not used: it adds a field to every hello for no gain here.
-The row under a file says nothing about ECH; whether it was used is not shown anywhere yet.
+library it uses), and the name of the server travels inside the encrypted part of the hello, so the
+network between you and the site cannot read which site the connection is for. What stays visible:
+the server's address, and the DNS question that found it, unless your DNS is encrypted. If the
+network blocks ECH or the keys are stale, the connection is made again without it and a download
+that works without ECH still works; then the name was not hidden. This only happens when the HTTPS
+record was found (so not behind a proxy and not with the setting off), only for the first handshake
+of a connection. "GREASE" (an ECH extension sent to servers that published none) is not used: it
+adds a field to every hello for no gain here. The row under a file says nothing about ECH; whether
+it was used is not shown anywhere yet.
 
 ### What Confluo asks besides your link
 
@@ -507,7 +513,7 @@ Checked outside `cargo test`, by hand-run scripts in this round:
 ## Known gaps
 
 - No torrents, Usenet, Telegram or FTP.
-- DNS uses the system resolver, not the DNS servers of each interface. Proxies follow the system (Windows settings and PAC scripts, the proxy variables elsewhere) or one you enter; a proxy on another computer is reached over the chosen network, one on this computer directly. A public name that the proxy itself resolves to a machine inside its network is the proxy's to refuse, as in a browser. Not measured: a proxy reached over a second real network, since the test PC has one.
+- DNS uses the system resolver unless two or more networks are in use on Windows, where each name is asked through the network the connection leaves through. Proxies follow the system (Windows settings and PAC scripts, the proxy variables elsewhere) or one you enter; a proxy on another computer is reached over the chosen network, one on this computer directly. A public name that the proxy itself resolves to a machine inside its network is the proxy's to refuse, as in a browser. Not measured: a proxy reached over a second real network, since the test PC has one.
 - **macOS and Linux have only been checked by automated tests.** The engine builds and passes its
   tests on both in CI, and Linux was also run by hand under WSL2. Neither was tried on a machine
   with several real network interfaces, and the desktop app has only been built for Windows.
