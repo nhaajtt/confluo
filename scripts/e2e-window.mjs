@@ -14,7 +14,7 @@ import path from "node:path";
 
 const [appExe, srvExe, work] = process.argv.slice(2);
 if (!appExe || !srvExe || !work) throw new Error("usage: e2e-window.mjs <app.exe> <testsrv.exe> <work-folder>");
-const SRV = "127.0.0.1:8731", DEBUG = 9394, BRIDGE = "47893";
+const SRV = "127.0.0.1:8731", DEBUG = 9471, BRIDGE = "47893";
 const SIZE = 192 * 1048576;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 for (const d of ["state", "files", "profile"]) fs.mkdirSync(path.join(work, d), { recursive: true });
@@ -38,7 +38,7 @@ function launch() {
       CONFLUO_STATE_DIR: state,
       CONFLUO_BRIDGE_PORTS: BRIDGE,
       WEBVIEW2_USER_DATA_FOLDER: path.resolve(work, "profile"),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG} --remote-debugging-address=127.0.0.1`,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG} --remote-debugging-address=127.0.0.1 --remote-allow-origins=http://127.0.0.1:${DEBUG}`,
     },
   });
   started.push(app);
@@ -48,7 +48,8 @@ function launch() {
 async function page() {
   for (let i = 0; i < 100; i++) {
     const list = await fetch(`http://127.0.0.1:${DEBUG}/json`).then((r) => r.json()).catch(() => []);
-    const t = list.find((x) => x.type === "page");
+    const t = list.find((x) => x.type === "page" && !x.url.startsWith("devtools:") && x.url !== "about:blank");
+    if (process.env.E2E_DEBUG) console.log("targets", JSON.stringify(list.map((x) => [x.type, x.url, x.title])));
     if (t) {
       const ws = new WebSocket(t.webSocketDebuggerUrl);
       await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
@@ -71,7 +72,10 @@ try {
   await wait(1000);
   let app = launch();
   let p = await page();
-  check(await p.js('document.title') === "Confluo", "the window opened with its own state folder");
+  const title = await p.js("document.title");
+  check(title === "Confluo", `the window opened with its own state folder (title ${JSON.stringify(title)})`);
+  // Never drive a window that is not ours (another program may hold a debugging port).
+  if (title !== "Confluo") throw new Error("the debugging port answered for a different window; nothing was sent to it");
 
   // Add through the real command, as the field and the browser link do.
   await invoke(p, "add", { new: { urls: [`http://${SRV}/file`], dir: files, file_name: "e2e.bin" } });
