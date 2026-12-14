@@ -1,6 +1,6 @@
 // The downloads. Every file is a strip that the lines behind the page weave as its parts arrive.
 
-import { createMemo, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { clearFinished, say, toggle } from "./actions";
 import { api, type Item } from "./api";
 import { Minute } from "./chart";
@@ -103,6 +103,13 @@ function File(props: { it: Item }) {
   const it = () => props.it;
   const pct = () => percent(it());
   const open = () => opened() === it().id;
+  // A file that is not what its name says asks before it is shown, once per click
+  const [asking, setAsking] = createSignal(false);
+  const contradicts = () => it().proof?.findings.some((f) => f.kind === "mismatch") ?? false;
+  const reveal = () => {
+    setAsking(false);
+    api.reveal(it().id).catch((e) => say(String(e), true));
+  };
   return (
     <li class={`file ${it().status}`} classList={{ open: open() }} data-id={it().id}>
       <div class="line">
@@ -133,12 +140,22 @@ function File(props: { it: Item }) {
             </button>
           }
         >
-          <button onClick={() => api.reveal(it().id).catch((e) => say(String(e), true))}>Show in folder</button>
+          <button onClick={() => (contradicts() && !asking() ? setAsking(true) : reveal())}>Show in folder</button>
         </Show>
       </div>
       <Show when={it().status === "completed" && it().proof?.findings.length}>
         <ul class="proof" aria-label="What was checked">
-          <For each={it().proof.findings}>{(f) => <li data-kind={f.kind}>{f.text}</li>}</For>
+          <For each={it().proof.findings}>
+            {(f) => (
+              <li data-kind={f.kind}>
+                {f.text}
+                <Show when={f.kind === "mismatch" && asking()}>
+                  {" "}
+                  <button onClick={reveal}>Show it anyway</button> <button onClick={() => setAsking(false)}>Leave it</button>
+                </Show>
+              </li>
+            )}
+          </For>
         </ul>
       </Show>
       <Show when={open()}>

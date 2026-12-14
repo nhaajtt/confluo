@@ -33,9 +33,12 @@ sigstore-trust-root = { version = "0.18.0", default-features = false }
 sigstore-types = "0.18.0"
 minisign-verify = "0.3.2"
 snap = "1.1.1"
+idna = "1.1.0"
+tract-onnx = "0.23.11"
 
 [dev-dependencies]
 proptest = "1.12.0"
+flate2 = "1.1.11"
 sha2 = "0.11.1"
 tempfile = "3.27.0"
 url = "2.5.8"

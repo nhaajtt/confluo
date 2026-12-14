@@ -45,6 +45,8 @@ pub enum Kind {
     Nothing,
     /// How the connections were encrypted.
     Travelled,
+    /// What the name calls the file and what it is contradict each other where opening could hurt.
+    Mismatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,7 +257,7 @@ pub fn nothing_line(off: bool) -> Finding {
 
 /// Whether the findings show anything about the file itself (not only about how it travelled).
 pub fn shows_something(f: &[Finding]) -> bool {
-    f.iter().any(|f| !matches!(f.kind, Kind::NotChecked | Kind::Nothing | Kind::Travelled))
+    f.iter().any(|f| !matches!(f.kind, Kind::NotChecked | Kind::Nothing | Kind::Travelled | Kind::Mismatch))
 }
 
 /// Whether a check could not run. Then nobody knows that nothing exists, and "Nothing to

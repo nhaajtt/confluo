@@ -1525,6 +1525,15 @@ pub async fn download(
             .await;
             let mut proof = proof;
             crate::proof::signed::merge(&mut proof, signed);
+            if let Some(said) = contradiction_of(&dest).await {
+                use crate::proof::Kind;
+                let at = proof
+                    .findings
+                    .iter()
+                    .position(|f| f.kind == Kind::Travelled)
+                    .unwrap_or(proof.findings.len());
+                proof.findings.insert(at, crate::proof::Finding::new(Kind::Mismatch, said));
+            }
             Ok(Outcome::Completed { path: dest, size: total, proof })
         }
         Ok(Command::Cancel) => {
@@ -1691,6 +1700,19 @@ async fn store_disagrees(
         // The store cannot be asked now: the first answer stands.
         None => Some((said.hex, got, store)),
     }
+}
+
+/// Whether the finished file is a program behind the name of a picture, document, archive or film.
+/// Looked at only for such names, on a blocking thread, and never a reason to fail a download.
+async fn contradiction_of(dest: &Path) -> Option<String> {
+    let path = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        crate::mismatch::check(&path, &name).ok().flatten().map(|c| c.sentence(&name))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Who made the finished file: what Windows says about its signature, what a Sigstore

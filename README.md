@@ -393,6 +393,41 @@ Everything a server sends back is treated as hostile: a hash is taken only from 
 exactly the downloaded file, a Metalink is read without any entity or DTD and its mirror
 addresses are never used, and each parser has a fuzz target (`fuzz/`).
 
+## Is it what it says?
+
+When a finished file is a program behind the name of a picture, a document, an archive or a film
+(`invoice.pdf` that is a Windows program), the line under the file says so in one sentence, and
+"Show in folder" asks once whether to go on. Nothing else is said: a text format taken for a similar
+one, a spreadsheet that is really a zip, a wrong guess among documents stay silent. Archives are not
+unpacked, nothing is run, nothing leaves the computer, and it is not a verdict on whether a file is
+harmful: Windows' own scanner does that.
+
+How: Google's Magika model (Apache-2.0, 3.16 MB, SHA-256 `fe2d2eb4...`) is part of the program and runs
+on the processor through `tract`. It is loaded the first time a finished file has such a name (about
+7 ms) and costs about 25 ms per file; it adds the model (3.16 MB) and the `tract` code to the program.
+The model's makers publish the answers of their own program for a set of examples; this runtime meets
+them: features 9,261 of 9,261 exactly, 201 of 201 answers for files, 141 of 141 answers for contents
+(labels exactly, scores within 0.001 except one input of 8 bytes, which is within 0.0015); the
+test is `crates/confluo-engine/tests/magika_ref.rs`. Spoken only when the model is at least 95 %
+sure.
+
+Measured with `scripts/kind-eval.sh`: on 20,527 ordinary files with their usual names (490 extensions;
+the installed Python 3.12 and 3.13, the Rust toolchain and its crate sources, Git for Windows and Node.js,
+read only), of which 541 carry a name that could speak (png, svg, gif, jpg, zip, gz, pdf, ico, webp, tif,
+bmp and more), nothing was said: 0 false alarms. On a made-up set of 189 harmless files in 27
+kinds of names (jpg, png, pdf, docx, zip, rar, mp4, mkv ...) with 7 contents each, 135 were
+found: all Windows program stubs, a real Windows program, Linux program stubs, command scripts and
+PowerShell scripts (5 of 7 contents, every name). Not found: a made-up Windows shortcut header (the
+model gave it 90.4 %, below the bar) and a made-up Mac header (the model does not take it for one).
+
+## Look-alike addresses
+
+An address written with letters of other alphabets so that it reads like a well-known name (a Cyrillic
+"a" in `paypal.com`) is named under the finished file in one sentence. Only that: ordinary names in any
+alphabet, with accents or not, pass in silence (tested with more than 200 such names in many alphabets),
+and so do plain ASCII look-alikes (`paypa1.com`): a typo is not a disguise. The list of
+well-known names is short (`crates/confluo-engine/src/lookalike.rs`).
+
 ## Benchmarks
 
 Machine: Windows 11, i9-14900KS, 32 GB. Both apps download from `confluo-testsrv` on this machine's

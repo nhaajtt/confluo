@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Is it what it says?
+- A finished file that is a program behind the name of a picture, a document, an archive or a film (`invoice.pdf` that is a Windows program) is named in one sentence under the file, and "Show in folder" asks once before it goes on. It is not a verdict on harm, archives are not unpacked and nothing is run. 0 false alarms on 20,527 ordinary files (541 of them with a name that could speak); 135 of 189 made-up mislabelled files found. The file type model (Magika, 3.16 MB) is part of the program and loaded only for such files.
+- An address written with letters of other alphabets to read like a well-known name is named under the finished file; honest names in any alphabet are left alone.
+
 Proof of what you got
 - Under a finished file: what was shown about it and by whom (a checksum you entered, a hash a store or the same server lists, a Metalink), and what could not be checked. Lookups go only to the link's host or the store's own API, carry nothing of the link, and can be switched off. Metalink piece hashes repair bad pieces and name the address that sent them.
 - The sentence about how the connections were encrypted counts only connections that brought bytes of the file, and survives a pause or restart; for a part fetched by a version that kept no tally it says that it is not known.
