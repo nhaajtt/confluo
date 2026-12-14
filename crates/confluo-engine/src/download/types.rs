@@ -83,6 +83,8 @@ pub struct Config {
     pub attestations_api: Option<Url>,
     /// Minisign public keys pinned for sites: (host, key).
     pub minisign_pins: Vec<(String, String)>,
+    /// Asks each network's own DNS servers for the names a connection through that network needs.
+    pub resolver: Option<Arc<crate::dns::Resolver>>,
 }
 
 impl Default for Config {
@@ -110,6 +112,7 @@ impl Default for Config {
             store_plan: None,
             attestations_api: None,
             minisign_pins: Vec::new(),
+            resolver: None,
         }
     }
 }

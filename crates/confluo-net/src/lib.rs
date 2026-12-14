@@ -193,6 +193,58 @@ pub async fn connect(
     }
 }
 
+/// Sends one datagram from a UDP socket pinned to `bind` (if any) to `server` and returns the
+/// first reply that `accept` takes, within `timeout`. The socket is connected, so only the
+/// server's own address can answer, from a source port the system picked at random; replies that
+/// `accept` refuses (a wrong id, say) are skipped and the wait goes on.
+pub async fn udp_exchange(
+    bind: Option<&BindSpec>,
+    server: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    accept: impl Fn(&[u8]) -> bool,
+) -> io::Result<Vec<u8>> {
+    let domain = if server.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    let local: SocketAddr = match bind {
+        Some(b) => {
+            if !b.supports(&server) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "interface has no address of the server's family",
+                ));
+            }
+            sys::bind_to_interface(&socket, b, server.is_ipv4())?;
+            match server {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(b.v4.unwrap_or(Ipv4Addr::UNSPECIFIED)), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(b.v6.unwrap_or(Ipv6Addr::UNSPECIFIED)), 0),
+            }
+        }
+        None => match server {
+            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        },
+    };
+    socket.bind(&local.into())?;
+    socket.connect(&server.into())?;
+    let socket = tokio::net::UdpSocket::from_std(socket.into())?;
+    socket.send(query).await?;
+    let mut buf = vec![0u8; 4096];
+    let wait = async {
+        loop {
+            let n = socket.recv(&mut buf).await?;
+            if accept(&buf[..n]) {
+                return Ok(buf[..n].to_vec());
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")),
+    }
+}
+
 /// Connects to the first reachable address, racing families (RFC 8305 style):
 /// each next attempt starts after a short stagger unless the previous one already failed.
 pub async fn connect_any(

@@ -553,6 +553,8 @@ pub async fn download(
         confine: false,
         post_quantum_only: cfg.post_quantum_only,
         travel: Some(travel.clone()),
+        resolver: cfg.resolver.clone(),
+        ech: cfg.resolver.is_some(),
     };
     let (mut cmd_closed, mut routes_closed) = (false, false);
     let mut notes: Vec<String> = Vec::new();

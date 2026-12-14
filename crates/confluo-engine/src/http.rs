@@ -54,6 +54,11 @@ pub struct RequestOptions {
     pub post_quantum_only: bool,
     /// Where each connection records how it was encrypted.
     pub travel: Option<Arc<crate::proof::travel::Travel>>,
+    /// Asks each network's own DNS servers when a connection is pinned to a network; `None` is
+    /// the system resolver only.
+    pub resolver: Option<Arc<crate::dns::Resolver>>,
+    /// Use the Encrypted ClientHello keys of a server's HTTPS record, when the resolver finds them.
+    pub ech: bool,
 }
 
 impl Default for RequestOptions {
@@ -69,6 +74,8 @@ impl Default for RequestOptions {
             confine: false,
             post_quantum_only: false,
             travel: None,
+            resolver: None,
+            ech: false,
         }
     }
 }
@@ -221,6 +228,8 @@ pub struct Conn {
     pub remote: SocketAddr,
     /// Who vouches for this connection when it is not a public authority.
     pub read_by: Option<String>,
+    /// The name of the server went to it inside an encrypted hello (ECH), not in the clear.
+    pub ech: bool,
     /// Set when plain `http` goes through a proxy: requests then name the whole address
     /// and carry the proxy's login. (A tunnelled `https` connection needs neither.)
     plain_via: Option<crate::proxy::ProxyTarget>,
@@ -246,6 +255,9 @@ impl Conn {
             Some(p) => p.for_url(url).await?,
             None => None,
         };
+        // An Encrypted ClientHello configuration for this server, from its HTTPS record: only
+        // ever found by the per-network resolver, never behind a proxy.
+        let mut ech_list: Option<Vec<u8>> = None;
         let (mut tcp, remote) = match &proxy {
             Some(p) => {
                 // The way to the proxy is pinned to the route's interface like any other,
@@ -256,7 +268,16 @@ impl Conn {
                 confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?
             }
             None => {
-                let addrs = resolve(url).await?;
+                let addrs = match (&opts.resolver, url.host()) {
+                    (Some(r), Some(Host::Domain(name))) => {
+                        let port = url.port_or_known_default().unwrap_or(80);
+                        let want_ech = origin.https && opts.tls.is_none() && opts.ech;
+                        let got = r.resolve(bind, name, port, is_local(url), want_ech).await?;
+                        ech_list = got.ech;
+                        got.addrs
+                    }
+                    _ => resolve(url).await?,
+                };
                 confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?
             }
         };
@@ -276,6 +297,7 @@ impl Conn {
                 plain_via = Some(p.clone());
             }
         }
+        let mut ech_hidden = false;
         let mut read_by = None;
         let mut how = crate::proof::travel::Handshake::Plain;
         if !origin.https && opts.post_quantum_only {
@@ -284,11 +306,48 @@ impl Conn {
         let io: Box<dyn Io> = if origin.https {
             let name = ServerName::try_from(origin.host.trim_matches(['[', ']']).to_string())
                 .map_err(|e| Error::Tls(e.to_string()))?;
-            let tls = TlsConnector::from(opts.tls.clone().unwrap_or_else(crate::tls::default_config));
-            let stream = tokio::time::timeout(opts.connect_timeout, tls.connect(name, tcp))
+            // With the server's own ECH keys the name goes inside the encrypted hello. If that
+            // handshake fails for any reason, the connection is made again as usual: ECH never makes
+            // a download fail that works without it.
+            let private = ech_list
+                .as_deref()
+                .and_then(crate::tls::client_config_with_ech)
+                .filter(|_| opts.tls.is_none());
+            let mut tcp = Some(tcp);
+            let mut hidden = false;
+            let mut stream = None;
+            if let Some(cfg) = private {
+                let first = tcp.take().expect("connected");
+                match tokio::time::timeout(
+                    opts.connect_timeout,
+                    TlsConnector::from(cfg).connect(name.clone(), first),
+                )
                 .await
-                .map_err(|_| Error::Timeout("TLS handshake"))?
-                .map_err(|e| Error::Tls(e.to_string()))?;
+                {
+                    Ok(Ok(s)) => {
+                        hidden = matches!(
+                            s.get_ref().1.ech_status(),
+                            tokio_rustls::rustls::client::EchStatus::Accepted
+                        );
+                        stream = Some(s);
+                    }
+                    _ => tcp = Some(confluo_net::connect_any(bind, &[remote], opts.connect_timeout).await?.0),
+                }
+            }
+            let stream = match stream {
+                Some(s) => s,
+                None => {
+                    let tls = TlsConnector::from(opts.tls.clone().unwrap_or_else(crate::tls::default_config));
+                    tokio::time::timeout(
+                        opts.connect_timeout,
+                        tls.connect(name, tcp.take().expect("connected")),
+                    )
+                    .await
+                    .map_err(|_| Error::Timeout("TLS handshake"))?
+                    .map_err(|e| Error::Tls(e.to_string()))?
+                }
+            };
+            ech_hidden = hidden;
             if let Some(chain) = stream.get_ref().1.peer_certificates() {
                 read_by = crate::tls::read_by(chain);
             }
@@ -311,7 +370,19 @@ impl Conn {
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(Self { origin, sender, task, used: 0, remote, read_by, plain_via, tunnelled, how, counted: false })
+        Ok(Self {
+            origin,
+            sender,
+            task,
+            used: 0,
+            remote,
+            read_by,
+            ech: ech_hidden,
+            plain_via,
+            tunnelled,
+            how,
+            counted: false,
+        })
     }
 
     /// Counts this connection, once, as one that brought bytes of the file. Probes and

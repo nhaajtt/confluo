@@ -74,6 +74,7 @@ export interface Settings {
   proxy: ProxySettings;
   proof_lookups: boolean;
   post_quantum_only: boolean;
+  own_dns: boolean;
   minisign_pins: { host: string; key: string }[];
 }
 

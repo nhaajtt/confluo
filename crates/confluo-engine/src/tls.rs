@@ -20,6 +20,27 @@ fn provider() -> Arc<CryptoProvider> {
 
 /// A client configuration that trusts what the system trusts plus `extra_roots`.
 pub fn client_config(extra_roots: Vec<CertificateDer<'static>>) -> Arc<ClientConfig> {
+    build_config(extra_roots, None).expect("default TLS versions")
+}
+
+/// The same, for one server that published an Encrypted ClientHello configuration list (RFC 9849)
+/// in its HTTPS record: the real name goes inside the encrypted part of the hello. `None` when the
+/// list cannot be used here (no suite of it is supported); the connection then goes as usual.
+pub fn client_config_with_ech(list: &[u8]) -> Option<Arc<ClientConfig>> {
+    use tokio_rustls::rustls::client::{EchConfig, EchMode};
+    use tokio_rustls::rustls::pki_types::EchConfigListBytes;
+    let ech = EchConfig::new(
+        EchConfigListBytes::from(list.to_vec()),
+        tokio_rustls::rustls::crypto::aws_lc_rs::hpke::ALL_SUPPORTED_SUITES,
+    )
+    .ok()?;
+    build_config(Vec::new(), Some(EchMode::Enable(ech)))
+}
+
+fn build_config(
+    extra_roots: Vec<CertificateDer<'static>>,
+    ech: Option<tokio_rustls::rustls::client::EchMode>,
+) -> Option<Arc<ClientConfig>> {
     let provider = provider();
     let verifier: Arc<dyn ServerCertVerifier> =
         match Verifier::new_with_extra_roots(extra_roots.clone(), provider.clone()) {
@@ -42,14 +63,14 @@ pub fn client_config(extra_roots: Vec<CertificateDer<'static>>) -> Arc<ClientCon
                 }
             }
         };
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("default TLS versions")
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    let builder = ClientConfig::builder_with_provider(provider);
+    let builder = match ech {
+        Some(mode) => builder.with_ech(mode).ok()?,
+        None => builder.with_safe_default_protocol_versions().ok()?,
+    };
+    let mut cfg = builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(cfg)
+    Some(Arc::new(cfg))
 }
 
 /// The configuration every download shares.

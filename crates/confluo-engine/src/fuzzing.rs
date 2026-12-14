@@ -116,3 +116,35 @@ pub fn ranges(data: &[u8]) {
     let _ = set.complement(1500);
     let _ = set.density(1500, 16);
 }
+
+/// An answer from a DNS server, read against the question it claims to answer: a name and a
+/// type taken from the first bytes, so that the checks of the id, the question and the owner
+/// names all get to run. What comes out has to be bounded and may not name an address no
+/// server should.
+pub fn dns_answer(data: &[u8]) {
+    use crate::dns::wire;
+    let (kind, rest) = data.split_first().map_or((0, data), |(k, r)| (*k, r));
+    let qtype = [wire::TYPE_A, wire::TYPE_AAAA, wire::TYPE_HTTPS][usize::from(kind) % 3];
+    let inward_ok = kind & 0x80 != 0;
+    let Some(q) = wire::query("files.example.test", qtype, 0x1234) else { return };
+    // Both what a spoofer would send and what the real server would: the answer as it is, and
+    // with the right id put in front.
+    for reply in [rest.to_vec(), {
+        let mut r = rest.to_vec();
+        if r.len() >= 2 {
+            r[..2].copy_from_slice(&q.id.to_be_bytes());
+        }
+        r
+    }] {
+        let _ = wire::is_reply_to(&q, &reply);
+        if let Ok(found) = wire::read(&q, &reply, inward_ok) {
+            assert!(found.addrs.len() <= 17, "{}", found.addrs.len());
+            assert!(found.ech.as_ref().is_none_or(|e| e.len() <= 2050));
+            assert!(found.ttl.as_secs() >= 10 && found.ttl.as_secs() <= 3600);
+            for a in &found.addrs {
+                assert!(!a.is_unspecified() && !a.is_multicast(), "{a}");
+                assert!(inward_ok || !http::is_local_ip(*a), "{a}");
+            }
+        }
+    }
+}

@@ -317,6 +317,48 @@ newer bundle does not check against the old root: it is then "Not checked: ... d
 the Sigstore root this version carries (from 2026-12-14); a newer Confluo may carry newer keys" and
 never passed.
 
+### Which DNS server is asked
+
+When a connection leaves through one chosen network (not "the system's own route"), the name of the
+site is asked of the DNS servers that your system lists for that network (the ones DHCP or the VPN
+gave it), through that network: a UDP question from a random port with a random id, over that
+network's adapter, so each network finds the server nearest to it. Nothing new is asked: no server
+that your system does not already list, none built into Confluo. Setup: "Ask each network's own DNS
+servers" (on by default); off, every name goes to the system's resolver, exactly as before.
+
+- The system resolver answers instead, at once, for anything that is not a clean answer: no answer,
+  SERVFAIL, REFUSED, "no such name", an answer that was cut off, one for another id or another
+  question, one with more records than a real answer has, or a public name answered with an address
+  inside the network (private, loopback, link-local, shared 100.64.0.0/10; judged like a redirect to
+  such an address, unless the link itself started inside). The system resolver is also asked when
+  the network's server has not answered after 150 ms, and whichever answers first is used; a
+  server that was slower is left alone for a minute.
+- These names are always the system's: those in the hosts file, `.local`, `.lan` and the other
+  endings of home and company names, names of one label, the search suffixes of the computer and its
+  connections, and every namespace of the Windows Name Resolution Policy Table (the rules in
+  `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig` and
+  `HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`, read every thirty
+  seconds). If a rule cannot be read for certain, or any of these cannot, every name is the
+  system's.
+- With a proxy, no name of the link is looked up here at all; the proxy resolves it.
+- An answer is read by the `simple-dns` crate and then checked against the question: the id, the one
+  question, owners that belong to the name or its alias chain (at most eight), at most 48 records
+  per section, at most 16 addresses, an answer of at most 1500 bytes, a lifetime of ten seconds to an
+  hour. A fuzz target (`fuzz/fuzz_targets/dns_answer.rs`) feeds it garbage.
+- What is asked: the name (A and AAAA) and, for an https link, its HTTPS record (type 65, RFC 9460)
+  to find the server's Encrypted ClientHello keys. DNS over HTTPS to a server you pick is not
+  built.
+
+### Encrypted ClientHello
+
+When the HTTPS record of a server carries ECH keys (RFC 9849), Confluo gives them to rustls (the TLS
+library it uses), and the name of the server travels inside the encrypted part of the hello. This
+only happens through the per-network resolver (so not behind a proxy, and not with the setting
+off), only for the first handshake of a connection: if it fails for any reason, the connection is
+made again without it, so a download that works without ECH still works. "GREASE" (an ECH extension
+sent to servers that published none) is not used: it adds a field to every hello for no gain here.
+The row under a file says nothing about ECH; whether it was used is not shown anywhere yet.
+
 ### What Confluo asks besides your link
 
 Only while a file is downloading, and only when "Look for published hashes and signatures" is on
@@ -326,8 +368,8 @@ Only while a file is downloading, and only when "Look for published hashes and s
   Metalink named by the `Link` header of the answer;
 - once per folder, not per file: a list is kept for ten minutes (at most 64 entries and 8 MiB), and a
   companion file that three files in a row of one folder did not have is not asked for again there;
-- `<link>.sigstore.json` beside the file, and `<link>.minisig` when you gave a minisign key (with the
-  same per-folder memory);
+- `<link>.sigstore.json` beside the file, and `<link>.minisig` when you gave a minisign key (always, in every
+  file of a folder: a key is a check you asked for);
 - for a link to a GitHub release, after the download, GitHub's list of attestations for the file's
   SHA-256 (`api.github.com/repos/<owner>/<name>/attestations/sha256:<hash>`: the hash and the
   repository the link names, nothing else), and the one to three bundles that answer names, which

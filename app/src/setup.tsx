@@ -221,6 +221,12 @@ export function Setup() {
             onChange={(on) => void saveSettings({ post_quantum_only: on })}
           />
           <p>When on, a connection whose key exchange is not post-quantum is refused before anything is sent over it. Sites that do not offer one, and links that are not encrypted, will not download.</p>
+          <Toggle
+            on={s().own_dns}
+            label="Ask each network's own DNS servers"
+            onChange={(on) => void saveSettings({ own_dns: on })}
+          />
+          <p>When on, the name of a site is asked of the DNS servers your system lists for the network a connection leaves through, so each network finds its own nearest server. Names your system answers by itself (the hosts file, company and home names) and any answer that looks wrong still go to the system, which is also asked when a network's server is slow. Off, every name goes to the system only.</p>
         </section>
 
         <section>

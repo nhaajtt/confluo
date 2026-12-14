@@ -56,6 +56,8 @@ pub fn options_for(base: &RequestOptions) -> RequestOptions {
         confine: true,
         post_quantum_only: base.post_quantum_only,
         travel: None,
+        resolver: base.resolver.clone(),
+        ech: base.ech,
     }
 }
 

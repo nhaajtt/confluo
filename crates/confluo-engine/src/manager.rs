@@ -63,6 +63,9 @@ pub struct Settings {
     pub proof_lookups: bool,
     /// Refuse every connection that does not use a post-quantum key exchange.
     pub post_quantum_only: bool,
+    /// Ask the DNS servers of the network a connection leaves through (the ones the system lists
+    /// for it), instead of leaving every name to the system resolver.
+    pub own_dns: bool,
     /// Minisign public keys pinned for sites: a signature file beside a download from that
     /// host is checked with the key.
     pub minisign_pins: Vec<MinisignPin>,
@@ -87,6 +90,7 @@ impl Default for Settings {
             proxy: ProxySettings::default(),
             proof_lookups: true,
             post_quantum_only: false,
+            own_dns: true,
             minisign_pins: Vec::new(),
         }
     }
@@ -285,6 +289,8 @@ struct Inner {
     proxies: Mutex<Arc<Proxies>>,
     /// A proxy password that could not be sealed (no way to on this system) lives only here.
     proxy_password: Mutex<Option<String>>,
+    /// Asks each network's own DNS servers.
+    resolver: Arc<crate::dns::Resolver>,
 }
 
 fn now() -> u64 {
@@ -559,6 +565,7 @@ impl Manager {
                 }
             })
             .collect();
+        let initial_own_dns = saved.settings.own_dns;
         let book = Arc::new(RouteBook::default());
         book.allow_metered(saved.settings.allow_metered.clone());
         let limiter = Arc::new(Limiter::new(saved.settings.speed_limit));
@@ -585,6 +592,7 @@ impl Manager {
             wake: Notify::new(),
             proxies: Mutex::new(Arc::new(Proxies::system())),
             proxy_password: Mutex::new(None),
+            resolver: crate::dns::Resolver::new(initial_own_dns),
         });
         {
             let settings = inner.state.lock().unwrap().settings.proxy.clone();
@@ -638,6 +646,7 @@ impl Manager {
                 }
             }
         }
+        self.inner.resolver.set_on(settings.own_dns);
         let memory = self.inner.proxy_password.lock().unwrap().clone();
         *self.inner.proxies.lock().unwrap() = Arc::new(build_proxies(&settings.proxy, memory.as_deref()));
         // Pinned signature keys: a host and a valid minisign key each, no repeats, a sane number.
@@ -978,6 +987,7 @@ impl Inner {
                     proxy: Some(self.proxies.lock().unwrap().clone()),
                     lookups,
                     post_quantum_only,
+                    resolver: Some(self.resolver.clone()),
                     minisign_pins: pins,
                     ..Config::default()
                 };

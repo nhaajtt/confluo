@@ -1,6 +1,7 @@
 //! The Confluo download engine.
 
 pub mod disk;
+pub mod dns;
 pub mod download;
 pub mod error;
 #[doc(hidden)]

@@ -22,6 +22,7 @@ proptest! {
     #[test] fn resume_record(d in bytes()) { f::resume_record(&d) }
     #[test] fn saved_list(d in bytes()) { f::saved_list(&d) }
     #[test] fn proxy_answers(d in bytes()) { f::proxy_answers(&d) }
+    #[test] fn dns_answer(d in bytes()) { f::dns_answer(&d) }
     #[test] fn links(d in bytes()) { f::links(&d) }
     #[test] fn ranges(d in prop::collection::vec(any::<u8>(), 0..400)) { f::ranges(&d) }
 }

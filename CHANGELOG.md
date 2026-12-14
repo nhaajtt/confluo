@@ -15,6 +15,8 @@ Proof of what you got
 - Wording: a signature Windows refuses is a plain warning; a name in a certificate no authority Windows trusts stands behind is "names itself", never "signed by"; only a build provenance is "Built by" (other statements are "Attested by a workflow", a bare signature "Signed by a workflow"); a release record names its tag and a link to another tag gets no proof; a store's own digest that does not match says whose it was.
 - minisign: with a key the signature file is always asked for; a signature that does not hold for a key you gave keeps the file as `<name>.does-not-match`, checked before the file gets its name; lookups off and a key given says so.
 
+- Each network speaks for itself: a name is asked of the DNS servers the system lists for the network a connection leaves through (a clean answer only; anything else, a slow server included, goes to the system resolver at once), never for names the system answers from its own sources (hosts file, `.local`, single names, search suffixes, the Windows policy table), never behind a proxy. Setup has a switch; off is exactly the earlier behaviour. A server's Encrypted ClientHello keys, from its HTTPS record, hide the name of the site inside the handshake, with a plain retry if that fails.
+
 Faults fixed
 - HTTPS trusts what the system trusts (the platform verifier, so company scanners and private authorities work once the PC trusts them) and says "This connection is read by <name>" when a non-public authority vouches for it.
 - Proxies: Windows settings and PAC scripts, the proxy variables elsewhere, or one entered by hand; `https` goes through a CONNECT tunnel, a password is stored sealed, `--proxy` and `--no-proxy` in the command line.
