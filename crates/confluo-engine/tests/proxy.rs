@@ -346,3 +346,25 @@ async fn a_pac_script_is_not_told_the_path_or_the_login() {
     .unwrap();
     assert_eq!(via, [Some(3128), Some(3128)]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_link_inside_does_not_let_a_public_mirror_lead_inside() {
+    let near = Server::local(Behavior { size: 2 * MIB, seed: 58, ..Default::default() }).await;
+    let trap = Server::local(Behavior { size: 2 * MIB, seed: 58, ..Default::default() }).await;
+    let mirror = Server::local(Behavior {
+        size: 2 * MIB,
+        seed: 58,
+        redirect_to: Some(trap.url()),
+        ..Default::default()
+    })
+    .await;
+    let proxy = Proxy::start(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg();
+    c.proxy = through(&proxy, None);
+    let urls = [near.url(), format!("http://{HOST}:{}/inward", mirror.addr.port())];
+    let r = run_with(spec(dir.path(), &urls), c).await;
+    assert_file(&r, 58, 2 * MIB);
+    assert!(mirror.stats().requests.load(Ordering::Relaxed) > 0, "the mirror was never asked");
+    assert_eq!(trap.stats().requests.load(Ordering::Relaxed), 0, "the mirror led the download inside");
+}

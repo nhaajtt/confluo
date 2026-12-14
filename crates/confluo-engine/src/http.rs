@@ -402,8 +402,9 @@ pub async fn get(
     ask: &Ask<'_>,
 ) -> Result<Fetched> {
     let home = Origin::of(opts.secrets_for.as_ref().unwrap_or(url))?;
-    let start = opts.secrets_for.as_ref().unwrap_or(url).clone();
-    let mut started_local = is_local(url) || is_local(&start);
+    // Each address answers for itself: a first link inside the network does not let a
+    // public mirror beside it send the download inside.
+    let mut started_local = is_local(url);
     let mut redirected = false;
     let mut url = url.clone();
     for _ in 0..=MAX_REDIRECTS {
