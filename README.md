@@ -216,13 +216,25 @@ Under a finished file Confluo says what was shown about it, by whom, and no more
   `Repr-Digest` header, `<file>.sha256`, `SHA256SUMS` or a Metalink on the same server. The same
   server states both the file and the hash, so this proves a complete transfer, not an honest
   publisher.
-- "Does not match the hash listed in ..." - a list disagrees. The file is kept (a list can be stale);
-  your own checksum or a `Repr-Digest` mismatch still keeps it as `<name>.does-not-match`.
-- "Not checked: ..." - a lookup could not run (offline, the server did not answer). It is never
-  shown as passed. "Nothing to check it against." means nothing was found.
+- "Matches the hash listed in <list> on <host>, which is not the server that sent the file (<mirror>)" -
+  the list says something about the copy that arrived (a distribution's redirector and its mirrors).
+  "The same server states both" appears only when it is so for every server that sent bytes.
+- "Does not match the hash listed in ..." - a list beside the file disagrees. The file is kept (a list
+  can be stale). Your own checksum, a `Repr-Digest` mismatch, or a digest a store makes from the file
+  itself (GitHub, PyPI, npm, Hugging Face; the store is asked once more first) fail the download and
+  keep the file as `<name>.does-not-match`.
+- "Not checked: ..." - a lookup could not run (offline, the server did not answer, a store refused
+  the question because its allowance for your address is used up). It is never shown as passed, and
+  "Nothing to check it against." (nothing was found) is not shown next to it, because nobody knows.
 - A Metalink with piece hashes (RFC 5854) makes repair by piece possible: the pieces of the finished
   file are checked, only the bad ones are fetched again from another address, and the address that
-  sent bad pieces is named.
+  sent bad pieces is named. A file that already matches a checksum you entered, the server's digest or
+  a whole-file hash is not taken apart. Repair gives up after three pieces in a row that no address
+  delivers, and a list that disagrees with more than half of the pieces is called out of date and
+  nothing is fetched.
+- How the connections were encrypted counts only connections that brought bytes of the file, and is
+  kept across a pause. Where an earlier version left no tally, the sentence says that for the part
+  fetched before the pause it is not known.
 
 ### What Confluo asks besides your link
 
@@ -231,7 +243,10 @@ Only while a file is downloading, and only when "Look for published hashes and s
 
 - the host of your link: `<link>.sha256`, `SHA256SUMS` in the same folder, `<link>.meta4` or the
   Metalink named by the `Link` header of the answer;
-- for links to GitHub releases, Hugging Face, PyPI or npm, that store's own API:
+- once per folder, not per file: a list is kept for ten minutes (at most 64 entries and 8 MiB), and a
+  companion file that three files in a row of one folder did not have is not asked for again there;
+- for links to GitHub releases, Hugging Face, PyPI or npm, that store's own API (one answer covers
+  every asset of a release):
   `api.github.com`, `huggingface.co`, `pypi.org`, `registry.npmjs.org`.
 
 These requests carry no cookie, login, header or query of your link, are never followed to another

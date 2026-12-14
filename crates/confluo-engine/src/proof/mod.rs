@@ -75,6 +75,13 @@ pub struct Listed {
     pub trust: Trust,
     /// In words: "SHA256SUMS on example.org", "the Hugging Face file list".
     pub at: String,
+    /// The server that states it (`host` or `host:port`), for a list beside the file.
+    pub host: Option<String>,
+}
+
+/// How a server is named in words and in the record of who sent what: `host` or `host:port`.
+pub fn label(u: &url::Url) -> String {
+    format!("{}{}", u.host_str().unwrap_or(""), u.port().map(|p| format!(":{p}")).unwrap_or_default())
 }
 
 /// What the lookups found. Lookups never hold up the download and never fail it.
@@ -101,7 +108,69 @@ pub struct Have<'a> {
     pub entered_matched: bool,
     /// The hash the server sent with the file matched.
     pub header_matched: bool,
+    /// The server the link names (`host` or `host:port`): the one that sent the hash header.
     pub host: &'a str,
+    /// Every server that sent a byte of the file, and whether that list is complete.
+    pub senders: Vec<String>,
+    pub senders_known: bool,
+}
+
+/// Whether a server that states a hash is the one that sent the bytes.
+enum Sent {
+    /// Every server that sent bytes is the one stating the hash.
+    Same,
+    /// None of the senders is the one stating it, or only some are: they are named.
+    Other { all: bool, others: Vec<String> },
+    /// Some of the bytes came in a run that did not note who sent them.
+    Unknown,
+}
+
+fn who_sent(states: &str, have: &Have<'_>) -> Sent {
+    if !have.senders_known {
+        return Sent::Unknown;
+    }
+    let others: Vec<String> =
+        have.senders.iter().filter(|s| !s.eq_ignore_ascii_case(states)).cloned().collect();
+    if others.is_empty() {
+        Sent::Same
+    } else {
+        Sent::Other { all: others.len() == have.senders.len(), others }
+    }
+}
+
+/// The weak-hash note for the words, when the hash is one that proves little.
+fn weak(a: Algorithm) -> &'static str {
+    match a {
+        Algorithm::Sha1 => " (SHA-1, a weak hash)",
+        Algorithm::Md5 => " (MD5, a weak hash)",
+        _ => "",
+    }
+}
+
+fn matched(kind_same: Sent, what: String, states: &str, alg: Algorithm) -> Finding {
+    let weak = weak(alg);
+    match kind_same {
+        Sent::Same => Finding::new(
+            Kind::MatchesSameServer,
+            format!(
+                "Matches {what}{weak}. That shows the whole file arrived, not who made it: the same server states both."
+            ),
+        ),
+        Sent::Other { all, others } => Finding::new(
+            Kind::Matches,
+            format!(
+                "Matches {what}{weak}, which is {} server that sent the file ({}). That shows this copy is the one {states} lists, not who made it.",
+                if all { "not the" } else { "not the only" },
+                others.join(", ")
+            ),
+        ),
+        Sent::Unknown => Finding::new(
+            Kind::MatchesSameServer,
+            format!(
+                "Matches {what}{weak}. That shows the whole file arrived, not who made it. Part of the file came in an earlier run, and it is not known which server sent it."
+            ),
+        ),
+    }
 }
 
 /// Compares the finished file with every hash that was found. A mismatch with a found
@@ -112,12 +181,11 @@ pub fn judge(have: &Have<'_>, found: &Discovery) -> std::io::Result<Vec<Finding>
         out.push(Finding::new(Kind::MatchesEntered, "Matches the checksum you entered."));
     }
     if have.header_matched {
-        out.push(Finding::new(
-            Kind::MatchesSameServer,
-            format!(
-                "Matches the hash {} sent with it. That shows the whole file arrived, not who made it.",
-                have.host
-            ),
+        out.push(matched(
+            who_sent(have.host, have),
+            format!("the hash sent with the file by {}", have.host),
+            have.host,
+            Algorithm::Sha256,
         ));
     }
     let mut own: Vec<(Algorithm, String)> = Vec::new();
@@ -142,14 +210,14 @@ pub fn judge(have: &Have<'_>, found: &Discovery) -> std::io::Result<Vec<Finding>
         };
         out.push(if actual == l.checksum.hex {
             match l.trust {
-                Trust::SameServer => Finding::new(
-                    Kind::MatchesSameServer,
-                    format!(
-                        "Matches the hash listed in {}. That shows the whole file arrived, not who made it: the same server states both.",
-                        l.at
-                    ),
+                Trust::SameServer => {
+                    let states = l.host.as_deref().unwrap_or(have.host);
+                    matched(who_sent(states, have), format!("the hash listed in {}", l.at), states, alg)
+                }
+                Trust::Store => Finding::new(
+                    Kind::Matches,
+                    format!("Matches the hash {} lists for this file{}.", l.at, weak(alg)),
                 ),
-                Trust::Store => Finding::new(Kind::Matches, format!("Matches the hash {} lists for this file.", l.at)),
             }
         } else {
             Finding::new(
@@ -184,12 +252,29 @@ pub fn shows_something(f: &[Finding]) -> bool {
     f.iter().any(|f| !matches!(f.kind, Kind::NotChecked | Kind::Nothing | Kind::Travelled))
 }
 
+/// Whether a check could not run. Then nobody knows that nothing exists, and "Nothing to
+/// check it against" is not said.
+pub fn could_not_ask(f: &[Finding]) -> bool {
+    f.iter().any(|f| f.kind == Kind::NotChecked)
+}
+
 /// Wording that belongs to no one source.
 pub mod words {
     use super::{Finding, Kind, repair::Report};
 
     /// What repair by piece did, naming the address that sent bad pieces.
     pub fn repair(r: &Report, at: &str) -> Vec<Finding> {
+        let pieces = |n: usize| if n == 1 { "1 piece".to_string() } else { format!("{n} pieces") };
+        if r.stale {
+            return vec![Finding::new(
+                Kind::Differs,
+                format!(
+                    "{} of {} do not match the piece hashes in {at}, more than half. That list does not fit this file, so nothing was fetched again.",
+                    pieces(r.bad),
+                    pieces(r.pieces)
+                ),
+            )];
+        }
         if r.bad == 0 {
             return Vec::new();
         }
@@ -198,7 +283,6 @@ pub mod words {
         } else {
             r.culprits.iter().map(|(h, n)| format!("{h} ({n})")).collect::<Vec<_>>().join(", ")
         };
-        let pieces = |n: usize| if n == 1 { "1 piece".to_string() } else { format!("{n} pieces") };
         let mut out = Vec::new();
         if r.fixed > 0 {
             out.push(Finding::new(
@@ -214,8 +298,13 @@ pub mod words {
             out.push(Finding::new(
                 Kind::Differs,
                 format!(
-                    "{} still do not match the piece hashes in {at} (sent by {who}). The file or the list is wrong.",
-                    pieces(r.bad - r.fixed)
+                    "{} still do not match the piece hashes in {at} (sent by {who}). The file or the list is wrong.{}",
+                    pieces(r.bad - r.fixed),
+                    if r.gave_up {
+                        " No source could deliver three pieces in a row, so the rest was not tried."
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }

@@ -76,16 +76,22 @@ pub fn plan(url: &Url) -> Option<Plan> {
                 _ => ("models", &s[..]),
             };
             let parts: Vec<&str> = rest.iter().map(String::as_str).collect();
-            let [org, repo, "resolve", rev, path @ ..] = parts.as_slice() else { return None };
-            let (org, repo, rev) = (*org, *repo, *rev);
-            if path.is_empty() || ![org, repo, rev].iter().all(|p| plain(p)) || !path.iter().all(|p| plain(p))
+            // Old repositories have no owner: /gpt2/resolve/main/config.json.
+            let (name, path, rev) = match parts.as_slice() {
+                [org, repo, "resolve", rev, path @ ..] => (format!("{}/{}", enc(org), enc(repo)), path, *rev),
+                [repo, "resolve", rev, path @ ..] => (enc(repo), path, *rev),
+                _ => return None,
+            };
+            if path.is_empty()
+                || !plain(rev)
+                || !parts.iter().take_while(|p| **p != "resolve").all(|p| plain(p))
+                || !path.iter().all(|p| plain(p))
             {
                 return None;
             }
             let full = path.join("/");
             let dir = path[..path.len() - 1].join("/");
-            let mut api =
-                format!("https://huggingface.co/api/{kind}/{}/{}/tree/{}", enc(org), enc(repo), enc(rev));
+            let mut api = format!("https://huggingface.co/api/{kind}/{name}/tree/{}", enc(rev));
             if !dir.is_empty() {
                 api.push('/');
                 api.push_str(&path[..path.len() - 1].iter().map(|p| enc(p)).collect::<Vec<_>>().join("/"));
@@ -99,17 +105,24 @@ pub fn plan(url: &Url) -> Option<Plan> {
         }
         "github.com" => {
             let parts: Vec<&str> = s.iter().map(String::as_str).collect();
-            let [owner, repo, "releases", "download", tag, asset] = parts.as_slice() else { return None };
-            let (owner, repo, tag, asset) = (*owner, *repo, *tag, *asset);
-            if ![owner, repo, tag, asset].iter().all(|p| plain(p)) {
+            // .../releases/download/<tag>/<file>, or .../releases/latest/download/<file>.
+            let (owner, repo, tag, asset) = match parts.as_slice() {
+                [owner, repo, "releases", "download", tag, asset] => (*owner, *repo, Some(*tag), *asset),
+                [owner, repo, "releases", "latest", "download", asset] => (*owner, *repo, None, *asset),
+                _ => return None,
+            };
+            if ![owner, repo, tag.unwrap_or("x"), asset].iter().all(|p| plain(p)) {
                 return None;
             }
-            let api = format!(
-                "https://api.github.com/repos/{}/{}/releases/tags/{}",
-                enc(owner),
-                enc(repo),
-                enc(tag)
-            );
+            let api = match tag {
+                Some(tag) => format!(
+                    "https://api.github.com/repos/{}/{}/releases/tags/{}",
+                    enc(owner),
+                    enc(repo),
+                    enc(tag)
+                ),
+                None => format!("https://api.github.com/repos/{}/{}/releases/latest", enc(owner), enc(repo)),
+            };
             Some(Plan {
                 store: Store::GitHub,
                 api: Url::parse(&api).ok()?,
@@ -240,6 +253,15 @@ mod tests {
         let y =
             p("https://files.pythonhosted.org/packages/ab/cd/ef/Some_Pkg-1.2.3-py3-none-any.whl").unwrap();
         assert_eq!(y.api.as_str(), "https://pypi.org/pypi/some-pkg/1.2.3/json");
+        let l = p("https://github.com/o/r/releases/latest/download/tool.zip").unwrap();
+        assert_eq!(l.api.as_str(), "https://api.github.com/repos/o/r/releases/latest");
+        assert_eq!(l.file, "tool.zip");
+        let g2 = p("https://huggingface.co/gpt2/resolve/main/config.json").unwrap();
+        assert_eq!(g2.api.as_str(), "https://huggingface.co/api/models/gpt2/tree/main");
+        assert_eq!(g2.path, "config.json");
+        let d2 = p("https://huggingface.co/datasets/squad/resolve/main/data/x.parquet").unwrap();
+        assert_eq!(d2.api.as_str(), "https://huggingface.co/api/datasets/squad/tree/main/data");
+        assert!(p("https://huggingface.co/gpt2/resolve/main/").is_none());
         let n = p("https://registry.npmjs.org/@sc/pkg/-/pkg-2.0.1.tgz").unwrap();
         assert_eq!(n.api.as_str(), "https://registry.npmjs.org/@sc%2Fpkg/2.0.1");
     }

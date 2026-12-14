@@ -387,7 +387,8 @@ async fn fetch(
         data.truncate(keep);
         if keep > 0 {
             ctx.writer.write(*buf_at, data).await.map_err(Error::Disk)?;
-            ctx.provenance.lock().unwrap().note(*buf_at, keep as u64, source);
+            let sender = crate::proof::label(&ctx.sources[source].current.lock().unwrap());
+            ctx.provenance.lock().unwrap().note(*buf_at, keep as u64, &sender);
             *buf_at += keep as u64;
             lease.pos.store(*buf_at, Ordering::Release);
         }
@@ -434,6 +435,9 @@ async fn fetch(
             let n = data.len();
             if n == 0 {
                 continue;
+            }
+            if let (Some(t), Some(c)) = (&ctx.opts.travel, conn.as_mut()) {
+                c.brought_bytes(t);
             }
             ctx.cfg.limiter.take(n).await;
             route.route.limiter.take(n).await;
@@ -667,11 +671,12 @@ pub async fn download(
             .as_ref()
             .map(|(b, _)| b.clone())
             .unwrap_or_else(|| routes_rx.borrow().first().and_then(|r| r.bind.clone()));
+        let store = cfg.store_plan.clone();
         tokio::spawn(async move {
             let wants = crate::proof::lookup::Wants::default();
             tokio::time::timeout(
                 Duration::from_secs(25),
-                crate::proof::lookup::discover(&link, &names, header.as_deref(), bind, &base, &wants),
+                crate::proof::lookup::discover(&link, &names, header.as_deref(), bind, &base, &wants, store),
             )
             .await
             .ok()
@@ -727,6 +732,14 @@ pub async fn download(
 
     let done = resumed.as_ref().map(|j| j.done.clone()).unwrap_or_default();
     let fresh = resumed.is_none();
+    // How the earlier run's bytes travelled, and who sent them, is carried on; where an
+    // older record kept neither, it is not known and the words say so.
+    let had_bytes = !done.is_empty();
+    travel.seed(resumed.as_ref().and_then(|j| j.travel.clone()), had_bytes);
+    let earlier_senders = crate::proof::repair::Provenance::resumed(
+        resumed.as_ref().and_then(|j| j.wrote.as_deref()),
+        had_bytes,
+    );
     if let Some(size) = size {
         let need = size - done.total();
         if let Some(free) = disk::free_space(&spec.dir)
@@ -770,7 +783,7 @@ pub async fn download(
         whole,
         spare: Mutex::new(spare),
         read_by: Mutex::new(None),
-        provenance: Mutex::default(),
+        provenance: Mutex::new(earlier_senders),
         guard_sign_in: crate::probe::expects_a_file(Some(&paths.name)),
         cfg: cfg.clone(),
     });
@@ -783,6 +796,8 @@ pub async fn download(
         last_modified: primary.last_modified.clone(),
         file_name: paths.name.clone(),
         done,
+        travel: Some(travel.tally()),
+        wrote: ctx.provenance.lock().unwrap().to_record(),
     };
     if !whole && fresh {
         journal::save(&paths.journal, &journal_of(RangeSet::new())).map_err(Error::Disk)?;
@@ -1292,64 +1307,21 @@ pub async fn download(
             let total = size.unwrap_or_else(|| ctx.final_size.load(Ordering::Acquire));
             writer.sync().await.map_err(Error::Disk)?;
             writer.close().await;
-            let found = collect(lookup, &cfg).await;
-            let mut repair_findings = Vec::new();
-            if let (Some((pieces, at)), Some(total)) = (&found.pieces, size.filter(|_| !whole))
-                && pieces.covers(total)
-            {
-                finish(Phase::Verifying, on_snapshot, total, Some(total));
-                let urls: Vec<Url> = ctx
-                    .sources
-                    .iter()
-                    .filter(|s| !s.reserve && !s.dead.load(Ordering::Relaxed))
-                    .map(|s| s.current.lock().unwrap().clone())
-                    .collect();
-                let hosts: Vec<String> = ctx
-                    .sources
-                    .iter()
-                    .map(|s| {
-                        let u = &s.requested;
-                        format!(
-                            "{}{}",
-                            u.host_str().unwrap_or(""),
-                            u.port().map(|p| format!(":{p}")).unwrap_or_default()
-                        )
-                    })
-                    .collect();
-                let prov = ctx.provenance.lock().unwrap().clone();
-                let bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
-                let report = crate::proof::repair::run(
-                    &paths.part,
-                    total,
-                    pieces,
-                    &crate::proof::repair::Sources { urls: &urls, hosts: &hosts },
-                    &prov,
-                    bind,
-                    &ctx.opts,
-                )
-                .await
-                .map_err(Error::Disk)?;
-                if report.changed {
-                    // The front that was hashed on the way is no longer what is on disk.
-                    hasher = None;
-                    hash_job = None;
-                }
-                repair_findings = crate::proof::words::repair(&report, at);
-            }
-            let mut file_sha256: Option<String> = None;
+            let mut found = collect(lookup, &cfg).await;
+            let io = |e: tokio::task::JoinError| Error::Disk(std::io::Error::other(e));
+
+            // The digest of the finished file: the front was hashed on the way, only the rest is read now.
+            let mut actual: Option<String> = None;
             if let Some(alg) = hash_alg {
                 finish(Phase::Verifying, on_snapshot, total, Some(total));
                 let part = paths.part.clone();
-                let io = |e: tokio::task::JoinError| Error::Disk(std::io::Error::other(e));
-                // The front was hashed on the way; only the rest is read now.
                 let carried = match hash_job.take() {
                     Some(job) => job.await.map_err(io)?.ok(),
                     None => hasher.take(),
                 };
                 let incremental = carried.is_some();
-                let from_front = carried;
                 let part2 = part.clone();
-                let mut actual = tokio::task::spawn_blocking(move || match from_front {
+                let mut digest = tokio::task::spawn_blocking(move || match carried {
                     Some(mut h) => h.advance(&part2, total).map(|()| h.finish()),
                     None => hash::file_digest(&part2, alg, |_| {}),
                 })
@@ -1357,35 +1329,124 @@ pub async fn download(
                 .map_err(io)?
                 .or_else(|e| if incremental { Ok(String::new()) } else { Err(e) })
                 .map_err(Error::Disk)?;
-                let want = expected.as_ref().map(|c| c.hex.clone());
-                if want.as_ref().is_some_and(|w| *w != actual) && incremental {
+                if expected.as_ref().is_some_and(|c| c.hex != digest) && incremental {
                     // Bytes that were hashed may have been written over since: look again
                     // from the start before calling a file wrong.
-                    actual = tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
+                    digest = tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
                         .await
                         .map_err(io)?
                         .map_err(Error::Disk)?;
                 }
-                if let Some(expected) = expected.as_ref().filter(|c| c.hex != actual) {
-                    // Nothing says which bytes are wrong, but the file is not thrown away: it
-                    // is kept under a name that cannot be opened by mistake, and the list
-                    // offers to fetch it again.
-                    journal::remove(&paths.journal);
-                    let kept_name =
-                        name::unique(&spec.dir, &format!("{}.does-not-match", paths.name), Path::exists);
-                    let kept = spec.dir.join(kept_name);
-                    let kept = disk::replace_file(&paths.part, &kept).ok().map(|()| kept);
-                    if kept.is_none() {
-                        let _ = std::fs::remove_file(&paths.part);
-                    }
-                    return Err(Error::Integrity { expected: expected.hex.clone(), actual, kept });
-                }
-                if alg == Algorithm::Sha256 {
-                    file_sha256 = Some(actual);
-                }
+                actual = Some(digest);
             }
-            let proof =
-                settle(&spec, &primary, &paths.part, file_sha256, found, repair_findings, &travel).await?;
+
+            // Whatever says something about the whole file is compared first. A file one of
+            // them shows right is not taken apart by piece: a stale list of pieces and an
+            // old mirror would turn a good new file into the old one.
+            let shown_right =
+                whole_file_matches(&paths.part, hash_alg, actual.as_deref(), expected.as_ref(), &found)
+                    .await
+                    .map_err(Error::Disk)?;
+            let mut repair_findings = Vec::new();
+            if !shown_right
+                && let (Some((pieces, at)), Some(total)) = (&found.pieces, size.filter(|_| !whole))
+                && pieces.covers(total)
+            {
+                let items: Vec<crate::proof::repair::Item> = ctx
+                    .sources
+                    .iter()
+                    .filter(|s| !s.reserve && !s.dead.load(Ordering::Relaxed))
+                    .map(|s| {
+                        let url = s.current.lock().unwrap().clone();
+                        crate::proof::repair::Item { host: crate::proof::label(&url), url }
+                    })
+                    .collect();
+                let prov = ctx.provenance.lock().unwrap().clone();
+                let bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
+                let mut progress = |done: u64| {
+                    let mut s = blank(Phase::Verifying, &notes);
+                    s.file_name = paths.name.clone();
+                    s.size = Some(total);
+                    s.done = done.min(total);
+                    s.resumable = !whole;
+                    on_snapshot(s);
+                };
+                progress(0);
+                let report = crate::proof::repair::run(
+                    &paths.part,
+                    total,
+                    pieces,
+                    &items,
+                    &prov,
+                    bind,
+                    &ctx.opts,
+                    &mut crate::proof::repair::Ctl { command: &mut command, progress: &mut progress },
+                )
+                .await
+                .map_err(Error::Disk)?;
+                match report.stopped {
+                    Some(Command::Cancel) => {
+                        journal::remove(&paths.journal);
+                        let _ = std::fs::remove_file(&paths.part);
+                        return Ok(Outcome::Cancelled);
+                    }
+                    Some(_) => {
+                        // Every byte is on disk; the next run checks again.
+                        let all = RangeSet::from_spans([(0, total)]);
+                        let _ = journal::save(&paths.journal, &journal_of(all));
+                        return Ok(Outcome::Paused);
+                    }
+                    None => {}
+                }
+                if report.changed {
+                    // The front that was hashed on the way is no longer what is on disk.
+                    if let Some(alg) = hash_alg {
+                        let part = paths.part.clone();
+                        actual = Some(
+                            tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
+                                .await
+                                .map_err(io)?
+                                .map_err(Error::Disk)?,
+                        );
+                    }
+                }
+                repair_findings = crate::proof::words::repair(&report, at);
+            }
+            if let Some(expected) =
+                expected.as_ref().filter(|c| actual.as_deref().is_some_and(|a| c.hex != a))
+            {
+                return Err(not_the_file(&spec, &paths, expected.hex.clone(), actual.unwrap_or_default()));
+            }
+            // A store's own digest is made from the file itself, not a list beside it that
+            // can be stale: a file that does not match is a failure, after one more ask.
+            let ask_bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
+            if let Some((hex, got)) = store_disagrees(
+                &paths.part,
+                hash_alg,
+                actual.as_deref(),
+                &mut found,
+                cfg.store_plan.clone().or_else(|| crate::proof::stores::plan(&primary_url)),
+                &ctx.opts,
+                ask_bind,
+            )
+            .await
+            {
+                return Err(not_the_file(&spec, &paths, hex, got));
+            }
+            let file_sha256 = actual.filter(|_| hash_alg == Some(Algorithm::Sha256));
+            let (senders, senders_known) = ctx.provenance.lock().unwrap().senders();
+            let proof = settle(
+                &spec,
+                &primary,
+                &paths.part,
+                file_sha256,
+                found,
+                repair_findings,
+                &travel,
+                senders,
+                senders_known,
+            )
+            .await?;
             // The name was free when the download started; it may not be any more, and
             // another program may take it this very moment. The move never replaces.
             let (from, dir, name) = (paths.part.clone(), spec.dir.clone(), paths.name.clone());
@@ -1442,7 +1503,112 @@ async fn collect(
     found
 }
 
+/// Whether anything that states a hash for the whole file shows this file right: the
+/// checksum the user typed or the server sent, or a hash listed beside the file or in a store.
+async fn whole_file_matches(
+    part: &Path,
+    alg: Option<Algorithm>,
+    actual: Option<&str>,
+    expected: Option<&Checksum>,
+    found: &crate::proof::Discovery,
+) -> std::io::Result<bool> {
+    if let (Some(e), Some(a)) = (expected, actual)
+        && e.hex == a
+    {
+        return Ok(true);
+    }
+    let listed: Vec<Checksum> = found.listed.iter().map(|l| l.checksum.clone()).collect();
+    let (part, own) = (part.to_path_buf(), actual.map(str::to_owned));
+    tokio::task::spawn_blocking(move || {
+        for c in listed {
+            let got = match (&own, alg) {
+                (Some(h), Some(a)) if a == c.algorithm => h.clone(),
+                _ => hash::file_digest(&part, c.algorithm, |_| {})?,
+            };
+            if got == c.hex {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// The file does not match a hash that was meant for it as a whole: it is not thrown away,
+/// but kept under a name that cannot be opened by mistake, and the list offers to fetch it again.
+fn not_the_file(spec: &Spec, paths: &Paths, expected: String, actual: String) -> Error {
+    journal::remove(&paths.journal);
+    let kept_name = name::unique(&spec.dir, &format!("{}.does-not-match", paths.name), Path::exists);
+    let kept = spec.dir.join(kept_name);
+    let kept = disk::replace_file(&paths.part, &kept).ok().map(|()| kept);
+    if kept.is_none() {
+        let _ = std::fs::remove_file(&paths.part);
+    }
+    Error::Integrity { expected, actual, kept }
+}
+
+/// `Some((the store's hash, the file's))` when a store's own digest for this file does not
+/// match it, after the store was asked once more (the file may have been replaced meanwhile).
+async fn store_disagrees(
+    part: &Path,
+    alg: Option<Algorithm>,
+    actual: Option<&str>,
+    found: &mut crate::proof::Discovery,
+    plan: Option<crate::proof::stores::Plan>,
+    opts: &RequestOptions,
+    bind: Option<BindSpec>,
+) -> Option<(String, String)> {
+    use crate::proof::Trust;
+    async fn digest(
+        part: &Path,
+        alg: Option<Algorithm>,
+        actual: Option<&str>,
+        c: &Checksum,
+    ) -> Option<String> {
+        match (alg, actual) {
+            (Some(a), Some(h)) if a == c.algorithm => Some(h.to_string()),
+            _ => {
+                let part = part.to_path_buf();
+                let a = c.algorithm;
+                tokio::task::spawn_blocking(move || hash::file_digest(&part, a, |_| {})).await.ok()?.ok()
+            }
+        }
+    }
+    let said = found.listed.iter().find(|l| l.trust == Trust::Store)?.checksum.clone();
+    let got = digest(part, alg, actual, &said).await?;
+    if got == said.hex {
+        return None;
+    }
+    // Ask the store again before judging.
+    let plan = plan?;
+    crate::proof::lookup::forget_store(&plan);
+    let mut again = crate::proof::Discovery::default();
+    let mut slot = None;
+    let o = crate::proof::lookup::options_for(opts);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::proof::lookup::ask_store(&plan, bind.as_ref(), &o, &mut slot, &mut again),
+    )
+    .await;
+    match again.listed.iter().find(|l| l.trust == Trust::Store).map(|l| l.checksum.clone()) {
+        Some(now) => {
+            let got_now = digest(part, alg, actual, &now).await?;
+            if got_now == now.hex {
+                found.listed.retain(|l| l.trust != Trust::Store);
+                found.listed.extend(again.listed);
+                None
+            } else {
+                Some((now.hex, got_now))
+            }
+        }
+        // The store cannot be asked now: the first answer stands.
+        None => Some((said.hex, got)),
+    }
+}
+
 /// Compares the finished file with every hash that was found, and words the result.
+#[allow(clippy::too_many_arguments)]
 async fn settle(
     spec: &Spec,
     primary: &Probe,
@@ -1451,9 +1617,11 @@ async fn settle(
     found: crate::proof::Discovery,
     repaired: Vec<crate::proof::Finding>,
     travel: &crate::proof::travel::Travel,
+    senders: Vec<String>,
+    senders_known: bool,
 ) -> Result<crate::proof::Proof> {
     use crate::proof::{self, Finding, Kind};
-    let host = primary.url.host_str().unwrap_or("the server").to_string();
+    let host = proof::label(&primary.url);
     let (path, entered, header) =
         (part.to_path_buf(), spec.checksum.is_some(), spec.checksum.is_none() && primary.sha256.is_some());
     let (mut findings, off) = tokio::task::spawn_blocking(move || {
@@ -1463,6 +1631,8 @@ async fn settle(
             entered_matched: entered,
             header_matched: header,
             host: &host,
+            senders,
+            senders_known,
         };
         proof::judge(&have, &found).map(|f| (f, found.off))
     })
@@ -1470,7 +1640,7 @@ async fn settle(
     .map_err(|e| Error::Disk(std::io::Error::other(e)))?
     .map_err(Error::Disk)?;
     findings.splice(0..0, repaired);
-    if !proof::shows_something(&findings) {
+    if !proof::shows_something(&findings) && !proof::could_not_ask(&findings) {
         findings.insert(0, proof::nothing_line(off));
     }
     if let Some(t) = travel.tally().sentence() {

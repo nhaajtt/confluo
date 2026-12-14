@@ -27,6 +27,14 @@ pub struct Journal {
     /// Final file name inside the destination folder.
     pub file_name: String,
     pub done: RangeSet,
+    /// How the connections that brought this file so far were encrypted. Absent in records
+    /// from before it was kept: then, for the part already here, it is not known.
+    #[serde(default)]
+    pub travel: Option<crate::proof::travel::Tally>,
+    /// Which server wrote which stretch (start, length, `host:port`). Absent when it was
+    /// not kept or grew too long: then it is not known who sent the part already here.
+    #[serde(default)]
+    pub wrote: Option<Vec<(u64, u64, String)>>,
 }
 
 /// How a link is written into a journal. The journal sits in the download folder,
@@ -85,7 +93,17 @@ pub fn parse(bytes: &[u8]) -> Option<Journal> {
     if let Some(size) = j.size {
         done.remove(size, u64::MAX);
     }
-    Some(Journal { done, ..j })
+    let travel = j.travel.map(|t| t.sanitized());
+    let wrote = j.wrote.map(|w| {
+        w.into_iter()
+            .take(crate::proof::repair::MAX_SPANS)
+            .map(|(a, l, mut h)| {
+                h.truncate(255);
+                (a, l, h)
+            })
+            .collect()
+    });
+    Some(Journal { done, travel, wrote, ..j })
 }
 
 /// Whether `dir` holds an interrupted download of `url`.
@@ -118,6 +136,8 @@ mod tests {
             etag: Some("\"e\"".into()),
             last_modified: None,
             file_name: "b".into(),
+            travel: None,
+            wrote: None,
             done: RangeSet::from_spans([(0, 10), (50, 60)]),
         };
         save(&p, &j).unwrap();

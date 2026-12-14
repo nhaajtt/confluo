@@ -226,6 +226,10 @@ pub struct Conn {
     plain_via: Option<crate::proxy::ProxyTarget>,
     /// Set when `https` goes through a `CONNECT` tunnel.
     tunnelled: bool,
+    /// How this connection is encrypted, read from its handshake.
+    how: crate::proof::travel::Handshake,
+    /// Whether it has been counted as one that brought bytes of the file.
+    counted: bool,
 }
 
 impl Drop for Conn {
@@ -273,6 +277,7 @@ impl Conn {
             }
         }
         let mut read_by = None;
+        let mut how = crate::proof::travel::Handshake::Plain;
         if !origin.https && opts.post_quantum_only {
             return Err(Error::NotPostQuantum("this link is not encrypted".into()));
         }
@@ -297,21 +302,25 @@ impl Conn {
                 let named = group.map_or_else(|| "an unknown key exchange".to_string(), |g| g.name);
                 return Err(Error::NotPostQuantum(format!("{} chose {named}", origin.host)));
             }
-            if let Some(t) = &opts.travel {
-                t.record(group);
-            }
+            how = crate::proof::travel::Handshake::Tls(group);
             Box::new(stream)
         } else {
-            if let Some(t) = &opts.travel {
-                t.record_plain();
-            }
             Box::new(tcp)
         };
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(Self { origin, sender, task, used: 0, remote, read_by, plain_via, tunnelled })
+        Ok(Self { origin, sender, task, used: 0, remote, read_by, plain_via, tunnelled, how, counted: false })
+    }
+
+    /// Counts this connection, once, as one that brought bytes of the file. Probes and
+    /// lookups never call this, so they are not in the tally under a file.
+    pub fn brought_bytes(&mut self, travel: &crate::proof::travel::Travel) {
+        if !self.counted {
+            self.counted = true;
+            travel.record(&self.how);
+        }
     }
 
     /// Whether this connection reaches its origin through a proxy.

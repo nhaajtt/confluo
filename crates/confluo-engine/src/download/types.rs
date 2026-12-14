@@ -72,6 +72,10 @@ pub struct Config {
     pub lookups: bool,
     /// Refuse a connection that does not use a post-quantum key exchange.
     pub post_quantum_only: bool,
+    /// Which store's index to ask about the file, when it is not the one the link names
+    /// (so that a test can stand in for a store on its own computer).
+    #[doc(hidden)]
+    pub store_plan: Option<crate::proof::stores::Plan>,
 }
 
 impl Default for Config {
@@ -96,6 +100,7 @@ impl Default for Config {
             proxy: None,
             lookups: false,
             post_quantum_only: false,
+            store_plan: None,
         }
     }
 }
