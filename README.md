@@ -324,7 +324,7 @@ Checked outside `cargo test`, by hand-run scripts in this round:
 ## Known gaps
 
 - No torrents, Usenet, Telegram or FTP.
-- No proxy support. DNS uses the system resolver, not the DNS servers of each interface.
+- DNS uses the system resolver, not the DNS servers of each interface. Proxies follow the system (Windows settings and PAC scripts, the proxy variables elsewhere) or one you enter; a proxy on another computer is reached over the chosen network, one on this computer directly. Not measured: a proxy reached over a second real network, since the test PC has one.
 - **macOS and Linux have only been checked by automated tests.** The engine builds and passes its
   tests on both in CI, and Linux was also run by hand under WSL2. Neither was tried on a machine
   with several real network interfaces, and the desktop app has only been built for Windows.

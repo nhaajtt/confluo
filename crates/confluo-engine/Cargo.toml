@@ -2,6 +2,8 @@
 name = "confluo-engine"
 version = "0.3.0"
 edition.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
 base64 = "0.23.1"
@@ -35,7 +37,7 @@ confluo-net = { path = "../confluo-net" }
 confluo-testsrv = { path = "../confluo-testsrv" }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_IO", "Win32_System_Ioctl", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_IO", "Win32_System_Ioctl", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Networking_WinHttp"] }
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

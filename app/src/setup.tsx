@@ -152,6 +152,43 @@ export function Setup() {
           <Show when={mode() === "only"}>
             <For each={usable()}>{(i) => <Toggle on={chosen().includes(i.name)} label={i.has_gateway ? i.label : `${i.label}, no way out`} onChange={() => toggleNet(i.name)} />}</For>
           </Show>
+          <For each={interfaces().filter((i) => i.up && i.has_gateway && i.metered)}>
+            {(i) => (
+              <Toggle
+                on={s().allow_metered.includes(i.network ?? i.key)}
+                label={`Use ${i.label} although it is metered (${i.metered})`}
+                onChange={(on) => {
+                  const key = i.network ?? i.key;
+                  const rest = s().allow_metered.filter((k) => k !== key);
+                  void saveSettings({ allow_metered: on ? [...rest, key] : rest }).then(refreshNetwork);
+                }}
+              />
+            )}
+          </For>
+        </section>
+
+        <section>
+          <h3>Proxy</h3>
+          <div class="choice" role="radiogroup" aria-label="Proxy" onKeyDown={radioKeys}>
+            <button role="radio" aria-checked={s().proxy.mode === "system"} onClick={() => void saveSettings({ proxy: { ...s().proxy, mode: "system" } })}>
+              Like the system
+            </button>
+            <button role="radio" aria-checked={s().proxy.mode === "off"} onClick={() => void saveSettings({ proxy: { ...s().proxy, mode: "off" } })}>
+              None
+            </button>
+            <button role="radio" aria-checked={s().proxy.mode === "manual"} onClick={() => void saveSettings({ proxy: { ...s().proxy, mode: "manual" } })}>
+              This one
+            </button>
+          </div>
+          <Show when={s().proxy.mode === "manual"}>
+            <label class="set">
+              <span>
+                Proxy address
+                <small>Like proxy.example:3128 or http://name:password@proxy.example:3128. The password is stored sealed for this user.</small>
+              </span>
+              <input type="text" placeholder="host:port" value={s().proxy.url} onChange={(e) => void saveSettings({ proxy: { ...s().proxy, url: e.currentTarget.value.trim() } })} />
+            </label>
+          </Show>
         </section>
 
         <section>

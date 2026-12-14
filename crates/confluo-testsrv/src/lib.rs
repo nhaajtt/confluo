@@ -71,6 +71,8 @@ pub struct Behavior {
     pub extra_headers: Vec<(String, String)>,
     /// Content type of the file answer.
     pub content_type: String,
+    /// Served at `/proxy.pac` as a proxy auto-configuration script.
+    pub pac: Option<String>,
 }
 
 impl Default for Behavior {
@@ -100,6 +102,7 @@ impl Default for Behavior {
             sha256_hex: None,
             extra_headers: Vec::new(),
             content_type: "application/octet-stream".into(),
+            pac: None,
         }
     }
 }
@@ -256,6 +259,11 @@ impl Server {
     }
 
     /// The file's address when the server speaks TLS (the name `localhost`).
+    /// The address of the file for a server certificate made for `host`.
+    pub fn https_url_for(&self, host: &str) -> String {
+        format!("https://{host}:{}/file", self.addr.port())
+    }
+
     pub fn https_url(&self) -> String {
         format!("https://localhost:{}/file", self.addr.port())
     }
@@ -421,6 +429,16 @@ async fn handle(
         let _ = tx.try_send(Ok(Bytes::from(body)));
         let mut r = Response::new(ChanBody { rx, len: Some(len) });
         r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return Ok(r);
+    }
+    if path == "/proxy.pac" {
+        let Some(script) = b.pac.clone() else { return Ok(empty(StatusCode::NOT_FOUND)) };
+        let (tx, rx) = mpsc::channel(1);
+        let len = script.len() as u64;
+        let _ = tx.try_send(Ok(Bytes::from(script)));
+        let mut r = Response::new(ChanBody { rx, len: Some(len) });
+        r.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ns-proxy-autoconfig"));
         return Ok(r);
     }
     if !path.starts_with("/file") {
@@ -591,6 +609,140 @@ async fn handle(
     Ok(resp)
 }
 
+/// A forward proxy for tests: it understands `CONNECT` and absolute-form `GET`, can ask
+/// for a name and password, and sends every request to an address on this computer
+/// whatever name it was given, so a made-up host name leads to a test server.
+pub struct Proxy {
+    pub addr: SocketAddr,
+    seen: Arc<ProxySeen>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct ProxySeen {
+    tunnels: AtomicU64,
+    forwards: AtomicU64,
+    refused: AtomicU64,
+    /// What every `Proxy-Authorization` header was, in order (a test checks nothing leaks onward).
+    targets: Mutex<Vec<String>>,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Proxy {
+    /// Starts a proxy; with `login`, requests without that name and password get `407`.
+    pub async fn start(login: Option<(&str, &str)>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.expect("bind proxy");
+        let addr = listener.local_addr().unwrap();
+        let want = login.map(|(u, p)| format!("{u}:{p}")).map(|raw| {
+            const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::from("Basic ");
+            for chunk in raw.as_bytes().chunks(3) {
+                let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+                for i in 0..4 {
+                    out.push(if i <= chunk.len() {
+                        B64[(n >> (18 - 6 * i) & 63) as usize] as char
+                    } else {
+                        '='
+                    });
+                }
+            }
+            out
+        });
+        let seen = Arc::new(ProxySeen::default());
+        let state = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else { continue };
+                let (want, seen) = (want.clone(), state.clone());
+                conns.spawn(async move {
+                    // Read the request head.
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                        match client.read(&mut b).await {
+                            Ok(1) => head.push(b[0]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let first = text.lines().next().unwrap_or("").to_string();
+                    let given = text
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().starts_with("proxy-authorization:").then(|| l[20..].trim().to_string()));
+                    if want.is_some() && given != want {
+                        seen.refused.fetch_add(1, Ordering::Relaxed);
+                        let _ = client
+                            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let mut parts = first.split_whitespace();
+                    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    seen.targets.lock().unwrap().push(format!("{method} {target}"));
+                    if method == "CONNECT" {
+                        let port: u16 = target.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+                        let Ok(mut up) = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await else {
+                            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                            return;
+                        };
+                        seen.tunnels.fetch_add(1, Ordering::Relaxed);
+                        let _ = client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                    } else if let Some(rest) = target.strip_prefix("http://") {
+                        let (authority, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+                        let port: u16 = authority.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(80);
+                        let Ok(mut up) = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await else { return };
+                        seen.forwards.fetch_add(1, Ordering::Relaxed);
+                        // The same request in the form a server wants, without the proxy's login.
+                        let mut out = format!("{method} {path} HTTP/1.1\r\n");
+                        for l in text.lines().skip(1).filter(|l| !l.is_empty()) {
+                            if !l.to_ascii_lowercase().starts_with("proxy-") {
+                                out.push_str(l);
+                                out.push_str("\r\n");
+                            }
+                        }
+                        out.push_str("\r\n");
+                        if up.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                    } else {
+                        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        Self { addr, seen, task }
+    }
+
+    /// `http://127.0.0.1:port`, how a client is told about this proxy.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Tunnels opened and plain requests forwarded.
+    pub fn counts(&self) -> (u64, u64) {
+        (self.seen.tunnels.load(Ordering::Relaxed), self.seen.forwards.load(Ordering::Relaxed))
+    }
+
+    /// Requests turned away with `407`.
+    pub fn refused(&self) -> u64 {
+        self.seen.refused.load(Ordering::Relaxed)
+    }
+
+    /// The first line of every accepted request, as `METHOD target`.
+    pub fn targets(&self) -> Vec<String> {
+        self.seen.targets.lock().unwrap().clone()
+    }
+}
+
 /// A made-up certificate authority and a server certificate it signed, for tests of
 /// HTTPS: nothing here is trusted by any real system.
 pub struct Pki {
@@ -602,6 +754,11 @@ pub struct Pki {
 impl Pki {
     /// An authority named `ca_name` and a certificate for `localhost` under it.
     pub fn new(ca_name: &str) -> Self {
+        Self::with_names(ca_name, &["localhost"])
+    }
+
+    /// Like [`Pki::new`], with a server certificate for all of `names`.
+    pub fn with_names(ca_name: &str, names: &[&str]) -> Self {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
         let ca_key = KeyPair::generate().expect("key");
         let mut ca_params = CertificateParams::new(Vec::new()).expect("params");
@@ -609,7 +766,7 @@ impl Pki {
         ca_params.distinguished_name.push(DnType::CommonName, ca_name);
         let ca = ca_params.self_signed(&ca_key).expect("CA");
         let leaf_key = KeyPair::generate().expect("key");
-        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+        let leaf = CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>())
             .expect("params")
             .signed_by(&leaf_key, &Issuer::new(ca_params, ca_key))
             .expect("leaf");

@@ -60,6 +60,7 @@ function More(props: { it: Item }) {
           <Show when={snap()!.shared_uplink}> These networks go through the same router, so together they are no faster than one.</Show>
           <Show when={!snap()!.resumable}> This server cannot resume: after an interruption the file starts again.</Show>
           <For each={snap()!.notes}>{(n) => <> {n}.</>}</For>
+          <Show when={snap()!.read_by}> This connection is read by {snap()!.read_by}, which your computer trusts.</Show>
         </p>
       </Show>
       <Show when={running()}>
@@ -86,6 +87,9 @@ function More(props: { it: Item }) {
       </p>
       <div class="acts">
         <button onClick={() => navigator.clipboard.writeText(props.it.urls.join(" | ")).then(() => say("Link copied."))}>Copy link</button>
+        <Show when={props.it.kept}>
+          <button onClick={() => void api.fetchAgain(props.it.id)}>Fetch again</button>
+        </Show>
         <Show when={props.it.status === "queued"}>
           <button onClick={() => void api.moveTo(props.it.id, 0)}>Make it next</button>
         </Show>

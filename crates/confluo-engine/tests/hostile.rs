@@ -186,6 +186,7 @@ async fn endless_probe_answer_is_not_read_into_memory() {
         headers: Vec::new(),
         secrets_for: None,
         tls: None,
+        proxy: None,
         connect_timeout: Duration::from_secs(5),
         header_timeout: Duration::from_secs(5),
     };

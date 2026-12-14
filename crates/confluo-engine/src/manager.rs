@@ -15,6 +15,7 @@ use crate::error::Error;
 use crate::hash::Checksum;
 use crate::limit::Limiter;
 use crate::link;
+use crate::proxy::{Proxies, ProxyTarget};
 use crate::routes::{RouteBook, Selection, watch_routes};
 use crate::secret;
 
@@ -56,6 +57,7 @@ pub struct Settings {
     pub networks: Networks,
     /// Metered networks (by name) the user let automatic mode use.
     pub allow_metered: Vec<String>,
+    pub proxy: ProxySettings,
 }
 
 impl Default for Settings {
@@ -68,8 +70,34 @@ impl Default for Settings {
             network_limits: HashMap::new(),
             networks: Networks::Auto,
             allow_metered: Vec::new(),
+            proxy: ProxySettings::default(),
         }
     }
+}
+
+/// Where downloads get their proxy from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// What the system says: Windows' settings (a PAC script included), the proxy
+    /// environment variables elsewhere. What a browser would do.
+    #[default]
+    System,
+    /// No proxy, whatever the system says.
+    Off,
+    /// The one in `ProxySettings::url`.
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProxySettings {
+    pub mode: ProxyMode,
+    /// `host:port`, or `http://user@host:port`. A password typed after the name is
+    /// taken out and sealed.
+    pub url: String,
+    /// The password for `url`, sealed for this user on this PC.
+    pub sealed_password: Option<String>,
 }
 
 /// What the user (or the browser extension) asks for.
@@ -227,6 +255,10 @@ struct Inner {
     routes: watch::Receiver<Vec<Route>>,
     events: broadcast::Sender<Event>,
     wake: Notify,
+    /// Where new downloads get their proxy from, rebuilt when the setting changes.
+    proxies: Mutex<Arc<Proxies>>,
+    /// A proxy password that could not be sealed (no way to on this system) lives only here.
+    proxy_password: Mutex<Option<String>>,
 }
 
 fn now() -> u64 {
@@ -261,8 +293,57 @@ pub fn check_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Takes a password out of the proxy address and returns it.
+fn take_proxy_password(p: &mut ProxySettings) -> Option<String> {
+    let text = p.url.trim();
+    let with_scheme = if text.contains("://") { text.to_string() } else { format!("http://{text}") };
+    let mut url = Url::parse(&with_scheme).ok()?;
+    let pw =
+        url.password().map(|pw| percent_encoding::percent_decode_str(pw).decode_utf8_lossy().into_owned())?;
+    let _ = url.set_password(None);
+    p.url = url.to_string().trim_end_matches('/').to_string();
+    Some(pw)
+}
+
+/// The proxies a setting means.
+fn build_proxies(p: &ProxySettings, memory_password: Option<&str>) -> Proxies {
+    match p.mode {
+        ProxyMode::System => Proxies::system(),
+        ProxyMode::Off => Proxies::direct(),
+        ProxyMode::Manual => {
+            let Some(mut target) = ProxyTarget::parse(&p.url) else { return Proxies::direct() };
+            let password = p
+                .sealed_password
+                .as_deref()
+                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                .and_then(|sealed| secret::open(&sealed))
+                .and_then(|plain| String::from_utf8(plain).ok())
+                .or_else(|| memory_password.map(str::to_string));
+            if let (Some(pw), Ok(url)) =
+                (password, Url::parse(&format!("http://{}", p.url.trim_start_matches("http://"))))
+            {
+                target = target.with_login(
+                    &percent_encoding::percent_decode_str(url.username()).decode_utf8_lossy(),
+                    &pw,
+                );
+            }
+            Proxies::fixed(target, Vec::new())
+        }
+    }
+}
+
+/// The largest saved list that is read.
+const MAX_LIST_BYTES: u64 = 128 << 20;
+
 /// What follows the name of a file that failed its checksum.
 const KEPT_SUFFIX: &str = ".does-not-match";
+
+/// Reads a saved list the way [`Manager::open`] does and returns how many rows were
+/// understood and how many were set aside; `None` if the text is not a list at all.
+#[doc(hidden)]
+pub fn check_saved(bytes: &[u8]) -> Option<(usize, usize)> {
+    parse_saved(bytes).map(|s| (s.items.len(), s.skipped.len()))
+}
 
 /// Reads the saved list piece by piece, so that one row or one setting that this
 /// version cannot read costs nothing else. Returns `None` only for text that is not a list at all.
@@ -285,7 +366,8 @@ fn parse_saved(bytes: &[u8]) -> Option<Saved> {
         .chain(skipped.iter().filter_map(|v| v.get("id")?.as_u64()))
         .max()
         .unwrap_or(0);
-    let next_id = obj.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0).max(highest + 1);
+    let next_id =
+        obj.get("next_id").and_then(serde_json::Value::as_u64).unwrap_or(0).max(highest.saturating_add(1));
     Some(Saved { settings, next_id, items, skipped })
 }
 
@@ -383,7 +465,12 @@ impl Manager {
     pub fn open(state_dir: &Path, default_download_dir: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(state_dir)?;
         let file = state_dir.join("downloads.json");
-        let on_disk = std::fs::read(&file).ok();
+        // A list is a few kilobytes; one beyond this cannot be ours and is not read into memory.
+        let on_disk = std::fs::metadata(&file)
+            .ok()
+            .filter(|m| m.len() <= MAX_LIST_BYTES)
+            .and_then(|_| std::fs::read(&file).ok())
+            .or_else(|| std::fs::metadata(&file).ok().map(|_| Vec::from(*b"\0")));
         let parsed: Option<Saved> = on_disk.as_deref().and_then(parse_saved);
         if parsed.is_none() && on_disk.is_some_and(|b| !b.is_empty()) {
             // An unreadable list is set aside, not overwritten: it may still be repaired by hand.
@@ -451,7 +538,13 @@ impl Manager {
             routes,
             events,
             wake: Notify::new(),
+            proxies: Mutex::new(Arc::new(Proxies::system())),
+            proxy_password: Mutex::new(None),
         });
+        {
+            let settings = inner.state.lock().unwrap().settings.proxy.clone();
+            *inner.proxies.lock().unwrap() = Arc::new(build_proxies(&settings, None));
+        }
         if converted {
             // A list from before links were sealed is rewritten at once, so that the
             // old text with its secrets does not stay on disk.
@@ -485,6 +578,23 @@ impl Manager {
     }
 
     pub fn set_settings(&self, mut settings: Settings) {
+        // A password typed into the proxy address is sealed and taken out of the text.
+        let typed = take_proxy_password(&mut settings.proxy);
+        if let Some(pw) = typed {
+            match secret::seal(pw.as_bytes()) {
+                Some(sealed) => {
+                    settings.proxy.sealed_password =
+                        Some(base64::engine::general_purpose::STANDARD.encode(sealed));
+                    *self.inner.proxy_password.lock().unwrap() = None;
+                }
+                None => {
+                    settings.proxy.sealed_password = None;
+                    *self.inner.proxy_password.lock().unwrap() = Some(pw);
+                }
+            }
+        }
+        let memory = self.inner.proxy_password.lock().unwrap().clone();
+        *self.inner.proxies.lock().unwrap() = Arc::new(build_proxies(&settings.proxy, memory.as_deref()));
         settings.max_concurrent = settings.max_concurrent.clamp(1, 16);
         settings.connections_per_network = settings.connections_per_network.clamp(1, 64);
         self.inner.limiter.set_rate(settings.speed_limit);
@@ -538,7 +648,7 @@ impl Manager {
         let view = {
             let mut st = self.inner.state.lock().unwrap();
             let id = st.next_id;
-            st.next_id += 1;
+            st.next_id = st.next_id.saturating_add(1);
             let urls: Vec<String> = new.urls.iter().map(|u| u.trim().to_string()).collect();
             let shown_name = new
                 .file_name
@@ -788,6 +898,7 @@ impl Inner {
                     conns_max: conns.max(1),
                     conns_initial: Config::default().conns_initial.min(conns.max(1)),
                     limiter: self.limiter.clone(),
+                    proxy: Some(self.proxies.lock().unwrap().clone()),
                     ..Config::default()
                 };
                 let (tx, rx) = watch::channel(Command::Run);

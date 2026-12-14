@@ -65,6 +65,8 @@ pub struct Config {
     pub map_cells: usize,
     /// How HTTPS servers are verified; `None` is the system's trust.
     pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    /// Which proxy links go through; `None` connects directly.
+    pub proxy: Option<Arc<crate::proxy::Proxies>>,
 }
 
 impl Default for Config {
@@ -86,6 +88,7 @@ impl Default for Config {
             limiter: Arc::default(),
             map_cells: 256,
             tls: None,
+            proxy: None,
         }
     }
 }

@@ -9,3 +9,6 @@ __pycache__/
 /site/dist
 .cloudflare/
 film/frames/
+fuzz/target
+fuzz/corpus
+fuzz/artifacts

@@ -1,0 +1,79 @@
+[package]
+name = "confluo-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+confluo-engine = { path = "../crates/confluo-engine" }
+confluo-bridge = { path = "../crates/confluo-bridge" }
+
+# Not part of the main workspace: it needs a nightly compiler.
+[workspace]
+
+[[bin]]
+name = "disposition"
+path = "fuzz_targets/disposition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dates_and_ranges"
+path = "fuzz_targets/dates_and_ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "digests"
+path = "fuzz_targets/digests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume_record"
+path = "fuzz_targets/resume_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saved_list"
+path = "fuzz_targets/saved_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_answers"
+path = "fuzz_targets/proxy_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "links"
+path = "fuzz_targets/links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ranges"
+path = "fuzz_targets/ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bridge_request"
+path = "fuzz_targets/bridge_request.rs"
+test = false
+doc = false
+bench = false

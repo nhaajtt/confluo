@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use confluo_engine::limit::Limiter;
+use confluo_engine::proxy::{Proxies, ProxyTarget};
 use confluo_engine::routes::{RouteBook, Selection, watch_routes};
 use confluo_engine::{Checksum, Command, Config, Outcome, Route, Snapshot, Spec, download};
 use tokio::sync::watch;
@@ -28,6 +29,8 @@ OPTIONS (get):
   -n, --name <file>       file name (default: what the server suggests)
   -i, --interface <name>  use this network interface; repeat for several
       --system            let the operating system choose the route
+      --proxy <url>       send everything through this proxy, e.g. http://user:password@proxy:3128
+      --no-proxy          connect directly, whatever the system says (default: use the system's proxy)
       --allow-metered <network>  also use this metered network (automatic mode leaves them out)
       --emulate-links <r,r>  pretend to have networks of these speeds (e.g. 4m,1m); for testing
   -c, --connections <n>   most connections per network (default 32)
@@ -46,6 +49,8 @@ struct Args {
     interfaces: Vec<String>,
     allow_metered: Vec<String>,
     system: bool,
+    proxy: Option<String>,
+    no_proxy: bool,
     /// Speeds of pretend networks, for testing the scheduler on one machine.
     emulate: Vec<u64>,
     connections: Option<usize>,
@@ -77,6 +82,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         interfaces: Vec::new(),
         allow_metered: Vec::new(),
         system: false,
+        proxy: None,
+        no_proxy: false,
         emulate: Vec::new(),
         connections: None,
         limit: 0,
@@ -94,6 +101,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "-i" | "--interface" => a.interfaces.push(value("--interface")?),
             "--allow-metered" => a.allow_metered.push(value("--allow-metered")?),
             "--system" => a.system = true,
+            "--proxy" => a.proxy = Some(value("--proxy")?),
+            "--no-proxy" => a.no_proxy = true,
             "--emulate-links" => {
                 for part in value("--emulate-links")?.split(',') {
                     a.emulate.push(parse_rate(part).filter(|r| *r > 0).ok_or("bad --emulate-links")?);
@@ -223,6 +232,17 @@ async fn get(args: Args) -> ExitCode {
         limiter: Arc::new(Limiter::new(args.limit)),
         ..Config::default()
     };
+    cfg.proxy = Some(Arc::new(match (&args.proxy, args.no_proxy) {
+        (_, true) => Proxies::direct(),
+        (Some(url), false) => match ProxyTarget::parse(url) {
+            Some(target) => Proxies::fixed(target, Vec::new()),
+            None => {
+                eprintln!("error: --proxy needs an address like http://host:port");
+                return ExitCode::FAILURE;
+            }
+        },
+        (None, false) => Proxies::system(),
+    }));
     if let Some(n) = args.connections {
         cfg.conns_max = n.max(1);
         cfg.conns_initial = cfg.conns_initial.min(cfg.conns_max);

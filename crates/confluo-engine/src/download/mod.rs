@@ -525,6 +525,7 @@ pub async fn download(
         headers: spec.headers.clone(),
         secrets_for: Some(primary_url.clone()),
         tls: cfg.tls.clone(),
+        proxy: cfg.proxy.clone(),
         connect_timeout: cfg.connect_timeout,
         header_timeout: cfg.header_timeout,
     };
@@ -638,7 +639,7 @@ pub async fn download(
         notes.push("server does not support resuming; using one connection".into());
     }
 
-    // ---- Mirrors: only a link that provably serves the same bytes is mixed in. ----
+    // ---- Mirrors: mixed in only with an equal strong digest; a look-alike (same size and version, no digest) serves as a spare. ----
     let first_bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
     let mut sources = vec![Source::new(primary_url.clone(), &primary, false)];
     if !whole {

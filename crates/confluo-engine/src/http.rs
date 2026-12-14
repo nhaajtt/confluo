@@ -44,6 +44,8 @@ pub struct RequestOptions {
     pub secrets_for: Option<Url>,
     /// How HTTPS servers are verified; `None` is the system's trust (see [`crate::tls`]).
     pub tls: Option<Arc<ClientConfig>>,
+    /// Which proxy a link goes through; `None` connects directly.
+    pub proxy: Option<Arc<crate::proxy::Proxies>>,
 }
 
 impl Default for RequestOptions {
@@ -55,6 +57,7 @@ impl Default for RequestOptions {
             header_timeout: Duration::from_secs(20),
             secrets_for: None,
             tls: None,
+            proxy: None,
         }
     }
 }
@@ -123,6 +126,21 @@ pub fn is_local(url: &Url) -> bool {
     }
 }
 
+/// Resolves a host name (or address) with the system resolver.
+pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addrs.is_empty() {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no address for {host}"),
+        )));
+    }
+    Ok(addrs)
+}
+
 /// Resolves a URL's host with the system resolver.
 pub async fn resolve(url: &Url) -> Result<Vec<SocketAddr>> {
     let port = url.port_or_known_default().unwrap_or(80);
@@ -153,6 +171,11 @@ pub struct Conn {
     pub remote: SocketAddr,
     /// Who vouches for this connection when it is not a public authority.
     pub read_by: Option<String>,
+    /// Set when plain `http` goes through a proxy: requests then name the whole address
+    /// and carry the proxy's login. (A tunnelled `https` connection needs neither.)
+    plain_via: Option<crate::proxy::ProxyTarget>,
+    /// Set when `https` goes through a `CONNECT` tunnel.
+    tunnelled: bool,
 }
 
 impl Drop for Conn {
@@ -165,8 +188,40 @@ impl Conn {
     /// Opens a connection (TCP and, for https, TLS) without sending a request.
     pub async fn open(bind: Option<&BindSpec>, url: &Url, opts: &RequestOptions) -> Result<Self> {
         let origin = Origin::of(url)?;
-        let addrs = resolve(url).await?;
-        let (tcp, remote) = confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?;
+        let proxy = match &opts.proxy {
+            Some(p) => p.for_url(url).await,
+            None => None,
+        };
+        let (mut tcp, remote) = match &proxy {
+            Some(p) => {
+                // The way to the proxy is pinned to the route's interface like any other,
+                // except a proxy on this computer, which no interface leads to.
+                let addrs = resolve_host(&p.host, p.port).await?;
+                let local = addrs.iter().all(|a| a.ip().is_loopback());
+                let bind = if local { None } else { bind };
+                confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?
+            }
+            None => {
+                let addrs = resolve(url).await?;
+                confluo_net::connect_any(bind, &addrs, opts.connect_timeout).await?
+            }
+        };
+        let mut plain_via = None;
+        let tunnelled = proxy.is_some() && origin.https;
+        if let Some(p) = &proxy {
+            if origin.https {
+                crate::proxy::connect_tunnel(
+                    &mut tcp,
+                    origin.host.trim_matches(['[', ']']),
+                    origin.port,
+                    p.auth.as_deref(),
+                    opts.connect_timeout,
+                )
+                .await?;
+            } else {
+                plain_via = Some(p.clone());
+            }
+        }
         let mut read_by = None;
         let io: Box<dyn Io> = if origin.https {
             let name = ServerName::try_from(origin.host.trim_matches(['[', ']']).to_string())
@@ -187,7 +242,12 @@ impl Conn {
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
-        Ok(Self { origin, sender, task, used: 0, remote, read_by })
+        Ok(Self { origin, sender, task, used: 0, remote, read_by, plain_via, tunnelled })
+    }
+
+    /// Whether this connection reaches its origin through a proxy.
+    fn proxied(&self) -> bool {
+        self.plain_via.is_some() || self.tunnelled
     }
 
     fn alive(&self) -> bool {
@@ -209,6 +269,7 @@ fn build(
     opts: &RequestOptions,
     ask: &Ask<'_>,
     send_secrets: bool,
+    plain_via: Option<&crate::proxy::ProxyTarget>,
 ) -> Result<Request<Empty<Bytes>>> {
     let origin = Origin::of(url)?;
     let mut target = url.path().to_string();
@@ -223,8 +284,23 @@ fn build(
         format!("{}:{}", origin.host, origin.port)
     };
     let bad = |what: &str| Error::InvalidUrl(format!("bad {what}"));
+    // A proxy is asked for the whole address; a server only for the path.
+    let target = if plain_via.is_some() {
+        let mut whole = url.clone();
+        let _ = whole.set_username("");
+        let _ = whole.set_password(None);
+        whole.set_fragment(None);
+        whole.to_string()
+    } else {
+        target
+    };
     let mut req = Request::builder().method("GET").uri(target).body(Empty::new()).map_err(|_| bad("path"))?;
     let h = req.headers_mut();
+    if let Some(auth) = plain_via.and_then(|p| p.auth.as_deref())
+        && let Ok(v) = HeaderValue::from_str(auth)
+    {
+        h.insert(header::PROXY_AUTHORIZATION, v);
+    }
     h.insert(header::HOST, HeaderValue::from_str(&host).map_err(|_| bad("host"))?);
     h.insert(header::ACCEPT, HeaderValue::from_static("*/*"));
     // Byte offsets only mean something on the unencoded representation.
@@ -308,13 +384,15 @@ pub async fn get(
             // differently from one moment to the next. A link that itself reaches a
             // machine nearby (`nas`, `printer.lan`) may be redirected within the
             // local network; a public site must not point the downloader there.
+            // Through a proxy the connection says where the proxy is, not where the file is.
+            let went_local = !conn.proxied() && is_local_ip(conn.remote.ip());
             if !redirected {
-                started_local |= is_local_ip(conn.remote.ip());
-            } else if !started_local && is_local_ip(conn.remote.ip()) {
+                started_local |= went_local;
+            } else if !started_local && went_local {
                 *slot = None;
                 return Err(Error::Protocol("refused a redirect to a local address".into()));
             }
-            let req = build(&url, opts, ask, send_secrets)?;
+            let req = build(&url, opts, ask, send_secrets, conn.plain_via.as_ref())?;
             let sent = tokio::time::timeout(opts.header_timeout, async {
                 conn.sender.ready().await?;
                 conn.sender.send_request(req).await
@@ -422,6 +500,9 @@ pub fn check_status(resp: &Response<Incoming>) -> Result<()> {
     let code = resp.status().as_u16();
     if (200..300).contains(&code) {
         Ok(())
+    } else if code == 407 {
+        // Only a proxy asks for this login.
+        Err(Error::ProxyAuth)
     } else {
         Err(Error::Status { code, retry_after: retry_after(resp) })
     }
@@ -429,7 +510,11 @@ pub fn check_status(resp: &Response<Incoming>) -> Result<()> {
 
 /// `Content-Range: bytes a-b/total` as `(a, b, total)`; total is `None` for `*`.
 pub fn content_range(resp: &Response<Incoming>) -> Option<(u64, u64, Option<u64>)> {
-    let v = resp.headers().get(header::CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range(resp.headers().get(header::CONTENT_RANGE)?.to_str().ok()?)
+}
+
+/// The text form of [`content_range`].
+pub fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes")?.trim_start_matches([' ', '=']);
     let (span, total) = rest.split_once('/')?;
     let (a, b) = span.trim().split_once('-')?;

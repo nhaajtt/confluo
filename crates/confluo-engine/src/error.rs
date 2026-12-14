@@ -38,6 +38,10 @@ pub enum Error {
     NoRoute,
     #[error("the server kept failing: {0}")]
     GaveUp(String),
+    #[error("proxy: {0}")]
+    Proxy(String),
+    #[error("the proxy wants a name and password, or refused the ones given")]
+    ProxyAuth,
     #[error("this network asks you to sign in first: a web page came back instead of the file")]
     SignInNeeded,
     #[error("cancelled")]

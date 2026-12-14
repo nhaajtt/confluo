@@ -41,6 +41,7 @@ export interface Snapshot {
   steals: number;
   flush_ms: number;
   notes: string[];
+  read_by: string | null;
 }
 
 export interface Item {
@@ -56,6 +57,7 @@ export interface Item {
   added_at: number;
   finished_at: number | null;
   snapshot: Snapshot | null;
+  kept: string | null;
 }
 
 export type Networks = { mode: "auto" } | { mode: "system" } | { mode: "only"; names: string[] };
@@ -67,6 +69,14 @@ export interface Settings {
   speed_limit: number;
   network_limits: Record<string, number>;
   networks: Networks;
+  allow_metered: string[];
+  proxy: ProxySettings;
+}
+
+export interface ProxySettings {
+  mode: "system" | "off" | "manual";
+  url: string;
+  sealed_password: string | null;
 }
 
 export interface NewDownload {
@@ -87,6 +97,9 @@ export interface Interface {
   has_gateway: boolean;
   link_bps: number;
   addrs: string[];
+  key: string;
+  network: string | null;
+  metered: string | null;
 }
 
 export interface Route {
@@ -108,6 +121,7 @@ export const api = {
   resume: (id: number) => invoke<void>("resume", { id }),
   remove: (id: number, deleteFile: boolean) => invoke<void>("remove", { id, deleteFile }),
   moveTo: (id: number, index: number) => invoke<void>("move_to", { id, index }),
+  fetchAgain: (id: number) => invoke<void>("fetch_again", { id }),
   clearCompleted: () => invoke<void>("clear_completed"),
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings: Settings) => invoke<void>("set_settings", { settings }),

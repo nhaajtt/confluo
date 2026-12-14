@@ -33,6 +33,9 @@ struct InterfaceView {
     has_gateway: bool,
     link_bps: u64,
     addrs: Vec<String>,
+    key: String,
+    network: Option<String>,
+    metered: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -81,6 +84,11 @@ fn move_to(app: State<'_, App>, id: u64, index: usize) {
 }
 
 #[tauri::command]
+fn fetch_again(app: State<'_, App>, id: u64) {
+    app.manager.fetch_again(id);
+}
+
+#[tauri::command]
 fn clear_completed(app: State<'_, App>) {
     app.manager.clear_completed();
 }
@@ -105,6 +113,7 @@ fn interfaces() -> Vec<InterfaceView> {
         .into_iter()
         .filter(|i| i.medium != confluo_net::Medium::Loopback)
         .map(|i| InterfaceView {
+            key: i.key(),
             name: i.name,
             label: i.label,
             description: i.description,
@@ -113,6 +122,8 @@ fn interfaces() -> Vec<InterfaceView> {
             has_gateway: i.has_gateway,
             link_bps: i.link_bps,
             addrs: i.addrs.iter().map(ToString::to_string).collect(),
+            network: i.network.clone(),
+            metered: i.metered.clone(),
         })
         .collect()
 }
@@ -264,6 +275,7 @@ fn main() {
             remove,
             move_to,
             clear_completed,
+            fetch_again,
             get_settings,
             set_settings,
             interfaces,

@@ -63,10 +63,20 @@ pub fn save(path: &Path, journal: &Journal) -> io::Result<()> {
     crate::disk::replace_file(&tmp, path)
 }
 
-/// Loads a journal. A missing, unreadable or foreign-version file counts as "no journal".
+/// The most a journal file may hold; a bigger one is not one of ours.
+const MAX_JOURNAL_BYTES: u64 = 32 << 20;
+
+/// Loads a journal. A missing, unreadable, oversized or foreign-version file counts as "no journal".
 pub fn load(path: &Path) -> Option<Journal> {
-    let bytes = fs::read(path).ok()?;
-    let j: Journal = serde_json::from_slice(&bytes).ok()?;
+    if fs::metadata(path).ok()?.len() > MAX_JOURNAL_BYTES {
+        return None;
+    }
+    parse(&fs::read(path).ok()?)
+}
+
+/// Reads a journal from its bytes, trusting nothing in it.
+pub fn parse(bytes: &[u8]) -> Option<Journal> {
+    let j: Journal = serde_json::from_slice(bytes).ok()?;
     if j.version != VERSION {
         return None;
     }

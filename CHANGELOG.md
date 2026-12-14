@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Faults fixed
+- HTTPS trusts what the system trusts (the platform verifier, so company scanners and private authorities work once the PC trusts them) and says "This connection is read by <name>" when a non-public authority vouches for it.
+- Proxies: Windows settings and PAC scripts, the proxy variables elsewhere, or one entered by hand; `https` goes through a CONNECT tunnel, a password is stored sealed, `--proxy` and `--no-proxy` in the command line.
+- Metered, mobile-data and roaming networks are left out of automatic mode until you let one in, remembered per network. A sign-in page of a captive portal is never saved as the file.
+- Links with `user:password@` or a signed query are sealed in the saved list and shown with the secret hidden; older lists are converted.
+- A file that fails its checksum is kept as `<name>.does-not-match` with a "Fetch again" button instead of being deleted. Only `Repr-Digest` and `X-Checksum-Sha256` are believed as server digests.
+- A mirror is mixed in only when it shows the same strong digest; a look-alike is a spare, used when the main links keep failing.
+- Hashing runs while the file downloads, so the wait at the end is shorter.
+- One connection budget per gateway; the link to the browser keeps trying when its port is taken; one unreadable row no longer loses the whole list; two downloads naming the same file no longer replace each other.
+- UTF-8 in `Content-Disposition` and `Location`, `filename="a;b.zip"`, and a `Retry-After` date are read correctly.
+- Fuzz targets for every parser of outside data (`fuzz/`), the same entry points run as property tests in the normal test run; one overflow on a list with the largest possible id was found and fixed.
+
 ## 0.3.0
 
 A new window

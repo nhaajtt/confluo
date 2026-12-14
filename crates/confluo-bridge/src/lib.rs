@@ -281,6 +281,21 @@ pub async fn serve(token: String, ports: &[u16], on_offer: Arc<OnOffer>) -> io::
     Err(last)
 }
 
+/// Entry points for fuzzing: what a browser extension sends is foreign data.
+#[doc(hidden)]
+pub mod fuzzing {
+    /// An offer body, an origin and a signature, as bytes.
+    pub fn request(data: &[u8]) {
+        let text = String::from_utf8_lossy(data);
+        if let Ok(offer) = serde_json::from_slice::<super::Offer>(data) {
+            let _ = offer.url.len();
+        }
+        let _ = super::extension_origin(&text);
+        let _ = super::proof_matches("pairing code", b"message", &text);
+        let _ = super::unhex(&text);
+    }
+}
+
 /// A bridge that keeps trying: if every port is taken when it starts (another program,
 /// or a second copy of Confluo that is closing), it tries again every few seconds and
 /// comes up by itself as soon as one is free.

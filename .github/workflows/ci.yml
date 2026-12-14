@@ -57,5 +57,31 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: cargo install cargo-audit --version 0.22.1 --locked
       - run: cargo audit
+
+  # Licences, advisories, wildcard versions and unknown sources (deny.toml)
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - run: cargo deny check
+
+  # The parsers of foreign data, fuzzed for a short while (nightly compiler, Linux)
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.1 --locked
+      - name: Run each target for a minute
+        working-directory: fuzz
+        run: |
+          for t in disposition dates_and_ranges digests resume_record saved_list proxy_answers links ranges bridge_request; do
+            cargo fuzz run "$t" -- -max_total_time=60
+          done
