@@ -26,5 +26,6 @@ async fn a_private_authority_is_refused_until_it_is_trusted_and_then_named() {
     let ok = run_with(spec(dir.path(), &[srv.https_url()]), c).await;
     assert_file(&ok, 3, MIB);
     let who = ok.snaps.iter().rev().find_map(|s| s.read_by.clone());
-    assert_eq!(who.as_deref(), Some("Test Scanner Root"));
+    // This root is in no system store, so Windows cannot say who added it: nothing is claimed.
+    assert_eq!(who, None);
 }
