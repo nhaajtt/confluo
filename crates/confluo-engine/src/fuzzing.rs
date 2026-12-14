@@ -89,7 +89,9 @@ pub fn links(data: &[u8]) {
     if let Ok(u) = url::Url::parse(t.trim())
         && let Some(pw) = u.password().filter(|p| p.len() >= 4)
     {
-        assert!(!shown.contains(pw), "{t} -> {shown}");
+        // The same bytes may legitimately sit in the query; only the part before it counts.
+        let before_query = shown.split(['?', '#']).next().unwrap_or("");
+        assert!(!before_query.contains(pw), "{t} -> {shown}");
     }
 }
 

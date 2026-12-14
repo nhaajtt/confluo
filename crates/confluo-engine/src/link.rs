@@ -44,11 +44,35 @@ fn secret_name(name: &str) -> bool {
         || n == "sr"
 }
 
+/// Whether a second link with a login sits inside this text, as in an archive's
+/// `/web/2020/https://me:secret@host/`: something with a colon right before an `@`.
+fn nested_login(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        let before = text[..at].rsplit(['/', '\\', ' ', '\t', '\n']).next().unwrap_or("");
+        before.split_once(':').is_some_and(|(_, secret)| !secret.is_empty())
+    })
+}
+
+fn nested_in_path(url: &Url) -> bool {
+    nested_login(&percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy())
+}
+
+fn secret_pair(name: &str, value: &str) -> bool {
+    !value.is_empty() && (secret_name(name) || nested_login(value))
+}
+
+/// The part after `#` never reaches a server; some sites keep the key of a file there.
+fn secret_fragment(url: &Url) -> bool {
+    url.fragment().is_some_and(|f| f.len() >= 20 || f.split_once('=').is_some_and(|(k, _)| secret_name(k)))
+}
+
 /// Whether showing or storing this link in the clear would give something away.
 pub fn has_secret(url: &Url) -> bool {
     !url.username().is_empty()
         || url.password().is_some()
-        || url.query_pairs().any(|(k, v)| !v.is_empty() && secret_name(&k))
+        || url.query_pairs().any(|(k, v)| secret_pair(&k, &v))
+        || nested_in_path(url)
+        || secret_fragment(url)
 }
 
 /// The link with every secret replaced by [`MASK`]. A link without secrets comes back unchanged.
@@ -65,11 +89,17 @@ pub fn redact(url: &Url) -> String {
         let pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(k, v)| {
-                let hide = !v.is_empty() && secret_name(&k);
+                let hide = secret_pair(&k, &v);
                 (k.into_owned(), if hide { MASK.to_string() } else { v.into_owned() })
             })
             .collect();
         out.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    if nested_in_path(url) {
+        out.set_path(MASK);
+    }
+    if secret_fragment(url) {
+        out.set_fragment(Some(MASK));
     }
     out.to_string()
 }
@@ -127,6 +157,54 @@ mod tests {
         ] {
             let shown = r(link);
             assert!(!shown.contains(secret), "{link} -> {shown}");
+        }
+    }
+
+    #[test]
+    fn logins_written_without_double_slashes_are_hidden_too() {
+        for link in [
+            "http:alice:hunter2@host.example/x",
+            "http:/alice:hunter2@host.example/x",
+            "http:\\\\alice:hunter2@host.example/x",
+            "HTTPS:alice:hunter2@host.example/x",
+            "ws:alice:hunter2@host.example/x",
+            "ht\ttp:alice:hun\nter2@host.example/x",
+            "https://alice:hunter%32@host.example/x",
+            "https://alice:p%40ss%3Aword@host.example/x",
+            "  http:alice:hunter2@host.example/x  ",
+        ] {
+            let shown = redact_text(link);
+            for secret in ["hunter2", "hunter%32", "p%40ss", "p@ss", "alice"] {
+                assert!(!shown.contains(secret), "{link:?} -> {shown}");
+            }
+        }
+        // Two links in one text: the second ends up inside the first, and is not shown either.
+        let shown = redact_text("http:a:pw1@h.example/x http:b:pw2@h.example/y");
+        assert!(!shown.contains("pw1") && !shown.contains("pw2"), "{shown}");
+    }
+
+    #[test]
+    fn a_login_in_a_link_inside_a_link_is_hidden() {
+        for link in [
+            "https://archive.example/web/2020/https://me:hunter2@host.example/x",
+            "https://archive.example/web/https%3A%2F%2Fme%3Ahunter2%40host.example%2Fx",
+            "https://go.example/r?to=https://me:hunter2@host.example/x",
+            "https://go.example/r?to=https%3A%2F%2Fme%3Ahunter2%40host.example",
+            "https://drop.example/file/abc#hunter2hunter2hunter2",
+            "https://drop.example/cb#access_token=hunter2",
+        ] {
+            assert!(has_secret(&Url::parse(link).unwrap()), "{link}");
+            assert!(!r(link).contains("hunter2"), "{link} -> {}", r(link));
+        }
+        for plain in [
+            "https://registry.example/@scope/pkg/-/pkg-1.0.tgz",
+            "https://blog.example/@someone/post",
+            "https://example.com/10:30/photo.jpg",
+            "https://example.com/mail?to=me@host.example",
+            "https://example.com/doc.pdf#page=12",
+        ] {
+            assert!(!has_secret(&Url::parse(plain).unwrap()), "{plain}");
+            assert_eq!(r(plain), plain);
         }
     }
 }

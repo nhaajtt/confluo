@@ -45,3 +45,10 @@ fn near_valid_records_and_lists_are_read_or_refused_never_trusted() {
         br#"{"items":[1,null,"x",{"id":"nope"},{"id":18446744073709551615}],"next_id":18446744073709551615}"#,
     );
 }
+
+/// Inputs the fuzzers found (kept so they cannot come back).
+#[test]
+fn inputs_found_by_the_fuzzers() {
+    f::dates_and_ranges(b"0,2 sep-21011102122121-6:9:0-GMT\xc2\x85");
+    f::links(b"ws:oJ:\xff\xff@R?\xab\xab\x00\x85\xab@[");
+}
