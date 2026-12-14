@@ -1,6 +1,6 @@
 // Application state. One store, updated by events from the engine.
 
-import { createSignal } from "solid-js";
+import { createMemo, createSignal } from "solid-js";
 import { createStore, produce, reconcile } from "solid-js/store";
 import { api, onEvents, type BridgeInfo, type Interface, type Item, type Route, type Settings } from "./api";
 
@@ -17,11 +17,18 @@ export const [settings, setSettings] = createSignal<Settings | null>(null);
 export const [routes, setRoutes] = createSignal<Route[]>([]);
 export const [interfaces, setInterfaces] = createSignal<Interface[]>([]);
 export const [bridge, setBridge] = createSignal<BridgeInfo | null>(null);
-export const [selected, setSelected] = createSignal<number | null>(null);
+/// The download that is unfolded.
+export const [opened, setOpened] = createSignal<number | null>(null);
 /// Bumped whenever a history buffer changes, so canvases know to redraw.
 export const [tick, setTick] = createSignal(0);
 
 const history = new Map<number, Sample[]>();
+/// What each network carried of a file, kept after it is finished for as long as the window is open.
+const carried = new Map<number, Record<string, number>>();
+
+export function carriedBy(id: number): Record<string, number> {
+  return carried.get(id) ?? {};
+}
 
 export function samples(id: number): Sample[] {
   return history.get(id) ?? [];
@@ -29,6 +36,7 @@ export function samples(id: number): Sample[] {
 
 function record(item: Item) {
   const snap = item.snapshot;
+  if (snap?.routes.length) carried.set(item.id, Object.fromEntries(snap.routes.map((r) => [r.id, r.bytes])));
   if (!snap || item.status !== "running") {
     if (item.status !== "running" && item.status !== "paused") history.delete(item.id);
     return;
@@ -52,20 +60,15 @@ function upsert(item: Item) {
   if (gone.has(item.id)) return;
   record(item);
   const i = items.findIndex((x) => x.id === item.id);
-  if (i < 0) {
-    setItems(items.length, item);
-    if (selected() == null) setSelected(item.id);
-  } else {
-    setItems(i, reconcile(item));
-  }
+  if (i < 0) setItems(items.length, item);
+  else setItems(i, reconcile(item));
 }
 
 async function loadList() {
   // A list read before a removal may arrive after it.
   const list = (await api.list()).filter((i) => !gone.has(i.id));
+  for (const item of list) record(item);
   setItems(reconcile(list));
-  const first = list[0];
-  if (selected() == null && first) setSelected(first.id);
 }
 
 export async function refreshNetwork() {
@@ -80,11 +83,12 @@ export async function init() {
     removed: (id) => {
       gone.add(id);
       history.delete(id);
+      carried.delete(id);
       setItems(produce((list) => {
         const i = list.findIndex((x) => x.id === id);
         if (i >= 0) list.splice(i, 1);
       }));
-      if (selected() === id) setSelected(items[0]?.id ?? null);
+      if (opened() === id) setOpened(null);
     },
     settings: (s) => {
       setSettings(s);
@@ -101,6 +105,43 @@ export async function init() {
   setInterval(() => refreshNetwork().catch(() => {}), 5000);
 }
 
+/// A network the window shows: one that is in use, or one that could be.
+export interface Net {
+  id: string;
+  label: string;
+  on: boolean;
+  /// It can be switched off and on by hand.
+  cuttable: boolean;
+  /// How fast its cable or radio is, in bits a second; 0 when unknown.
+  link: number;
+}
+
+export const nets = createMemo<Net[]>(() => {
+  const used = routes();
+  const ways = interfaces().filter((i) => i.up && i.has_gateway && i.addrs.length > 0);
+  // while the system decides the way (one network, or a VPN), there is nothing to switch
+  if (settings()?.networks.mode !== "only" && !used.some((r) => r.bound))
+    return used.map((r) => ({ id: r.id, label: ways.length === 1 ? ways[0]!.label : r.label, on: true, cuttable: false, link: ways.length === 1 ? ways[0]!.link_bps : 0 }));
+  const out: Net[] = ways.map((i) => ({ id: i.name, label: i.label, on: used.some((r) => r.id === i.name), cuttable: true, link: i.link_bps }));
+  for (const r of used) if (!out.some((n) => n.id === r.id)) out.push({ id: r.id, label: r.label, on: true, cuttable: r.bound, link: 0 });
+  return out.slice(0, 6);
+}, [], { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
+
+/// What a network is bringing in now, over all downloads.
+export function netRate(id: string): { rate: number; links: number; retrying: boolean } {
+  let [rate, links, retrying] = [0, 0, false];
+  for (const it of items) {
+    if (it.status !== "running") continue;
+    for (const r of it.snapshot?.routes ?? []) {
+      if (r.id !== id) continue;
+      rate += r.rate;
+      links += r.connections;
+      retrying ||= r.health === "retrying";
+    }
+  }
+  return { rate, links, retrying };
+}
+
 export function totalRate(): number {
   let sum = 0;
   for (const it of items) if (it.status === "running" && it.snapshot) sum += it.snapshot.rate;
@@ -114,9 +155,6 @@ export function count(status: Item["status"]): number {
 }
 
 // ---- Look and feel, kept in localStorage (applied before first paint by theme-init.js). ----
-
-export const ACCENTS = ["coral", "cyan", "orange", "green", "pink", "amber"] as const;
-export type Accent = (typeof ACCENTS)[number];
 
 function stored(key: string, fallback: string): string {
   try {
@@ -137,24 +175,12 @@ function store(key: string, value: string) {
 export const [theme, setThemeSignal] = createSignal<"dark" | "light">(
   stored("confluo.theme", "dark") === "light" ? "light" : "dark",
 );
-export const [accent, setAccentSignal] = createSignal<Accent>(
-  (ACCENTS as readonly string[]).includes(stored("confluo.accent", "coral"))
-    ? (stored("confluo.accent", "coral") as Accent)
-    : "coral",
-);
 export const [reducedMotion, setReducedSignal] = createSignal(stored("confluo.motion", "") === "reduced");
 
 export function setTheme(t: "dark" | "light") {
   document.documentElement.dataset.theme = t;
   store("confluo.theme", t);
   setThemeSignal(t);
-  setTick((n) => n + 1);
-}
-
-export function setAccent(a: Accent) {
-  document.documentElement.dataset.accent = a;
-  store("confluo.accent", a);
-  setAccentSignal(a);
   setTick((n) => n + 1);
 }
 

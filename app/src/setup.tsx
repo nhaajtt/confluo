@@ -1,22 +1,12 @@
-import { createMemo, For, onCleanup, onMount, Show } from "solid-js";
+// Everything that is set once: where files go, which networks, the browser, the look.
+
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
+import { saveSettings, say, setSetupOpen } from "./actions";
 import { api, type Networks } from "./api";
-import { saveSettings, say, setSetupOpen } from "./command";
 import { parseRate, rate } from "./format";
-import {
-  accent,
-  ACCENTS,
-  bridge,
-  interfaces,
-  reducedMotion,
-  refreshNetwork,
-  setAccent,
-  setBridge,
-  setReducedMotion,
-  settings,
-  setTheme,
-  theme,
-} from "./store";
+import { bridge, interfaces, reducedMotion, refreshNetwork, setBridge, setReducedMotion, settings, setTheme, theme } from "./store";
+import { version } from "../package.json";
 
 const FOCUSABLE = "button:not([disabled]), input:not([disabled]), select, a[href], [tabindex]:not([tabindex='-1'])";
 
@@ -33,18 +23,38 @@ function radioKeys(e: KeyboardEvent) {
   next?.click();
 }
 
-function Switch(props: { on: boolean; label: string; onChange: (on: boolean) => void }) {
+function Toggle(props: { on: boolean; label: string; onChange: (on: boolean) => void }) {
   return (
     <button class="switch" role="switch" aria-checked={props.on} onClick={() => props.onChange(!props.on)}>
-      <span aria-hidden="true">{props.on ? "[ON ]" : "[OFF]"}</span> {props.label}
+      <span>{props.label}</span>
+      <i aria-hidden="true" />
     </button>
   );
 }
 
+function Count(props: { label: string; max: number; value: number; onChange: (n: number) => void }) {
+  const set = (n: number) => props.onChange(Math.max(1, Math.min(props.max, n || 1)));
+  return (
+    <div class="set" role="group" aria-label={props.label}>
+      <span>{props.label}</span>
+      <span class="count">
+        <button aria-label="Fewer" disabled={props.value <= 1} onClick={() => set(props.value - 1)}>
+          −
+        </button>
+        <input type="text" inputmode="numeric" aria-label={props.label} value={props.value} onChange={(e) => set(parseInt(e.currentTarget.value, 10))} />
+        <button aria-label="More" disabled={props.value >= props.max} onClick={() => set(props.value + 1)}>
+          +
+        </button>
+      </span>
+    </div>
+  );
+}
+
 export function Setup() {
-  let panel: HTMLDivElement | undefined;
+  let panel!: HTMLDivElement;
   const s = () => settings()!;
   const mode = () => s().networks.mode;
+  const [bad, setBad] = createSignal(false);
   const chosen = () => (s().networks.mode === "only" ? (s().networks as { names: string[] }).names : []);
   const usable = createMemo(() => interfaces().filter((i) => i.up && i.addrs.length > 0));
   const setNetworks = (n: Networks) => void saveSettings({ networks: n }).then(refreshNetwork);
@@ -55,13 +65,13 @@ export function Setup() {
     setNetworks({ mode: "only", names: [...set] });
   };
   const close = () => setSetupOpen(false);
-  // Focus goes back where it was (the Setup button, usually) when the drawer closes.
+  // Focus goes back where it was (the Setup button, usually) when the panel closes.
   const opener = document.activeElement as HTMLElement | null;
   onCleanup(() => opener?.focus());
   // A modal dialog keeps Tab inside itself.
   const keys = (e: KeyboardEvent) => {
     if (e.key === "Escape") return close();
-    if (e.key !== "Tab" || !panel) return;
+    if (e.key !== "Tab") return;
     const all = [...panel.querySelectorAll<HTMLElement>(FOCUSABLE)];
     const [first, last] = [all[0], all[all.length - 1]];
     if (e.shiftKey && document.activeElement === first) {
@@ -73,155 +83,92 @@ export function Setup() {
     }
   };
   onMount(() => {
-    panel?.querySelector<HTMLElement>("button, input, select")?.focus();
+    panel.querySelector<HTMLElement>("button")?.focus();
     void refreshNetwork();
     void api.bridge().then(setBridge);
   });
   return (
     <div class="scrim" onClick={(e) => e.target === e.currentTarget && close()}>
-      <div
-        class="drawer"
-        ref={panel}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Setup"
-        onKeyDown={keys}
-      >
-        <header>
+      <div class="setup" ref={panel} role="dialog" aria-modal="true" aria-label="Setup" onKeyDown={keys}>
+        <div class="line">
           <h2>Setup</h2>
-          <button onClick={close} aria-label="Close setup">
-            ✕
-          </button>
-        </header>
+          <button onClick={close}>Done</button>
+        </div>
 
         <section>
-          <h3 class="lbl">Downloads</h3>
-          <label class="field">
-            <span>Save to</span>
-            <span class="pathrow">
-              <code title={s().download_dir}>{s().download_dir}</code>
-              <button
-                onClick={async () => {
-                  const dir = await pickFolder({ directory: true, defaultPath: s().download_dir });
-                  if (typeof dir === "string") await saveSettings({ download_dir: dir });
-                }}
-              >
-                Change
-              </button>
+          <h3>Downloads</h3>
+          <div class="set">
+            <span>
+              Save to
+              <small title={s().download_dir}>{s().download_dir}</small>
             </span>
-          </label>
-          <label class="field">
-            <span>At the same time</span>
-            <input
-              type="number"
-              min="1"
-              max="16"
-              value={s().max_concurrent}
-              onChange={(e) => void saveSettings({ max_concurrent: Math.max(1, Math.min(16, e.currentTarget.valueAsNumber || 1)) })}
-            />
-          </label>
-          <label class="field">
-            <span>Most links per network</span>
-            <input
-              type="number"
-              min="1"
-              max="64"
-              value={s().connections_per_network}
-              onChange={(e) =>
-                void saveSettings({ connections_per_network: Math.max(1, Math.min(64, e.currentTarget.valueAsNumber || 1)) })
-              }
-            />
-          </label>
-          <label class="field">
-            <span>Speed limit</span>
+            <button
+              onClick={async () => {
+                const dir = await pickFolder({ directory: true, defaultPath: s().download_dir });
+                if (typeof dir === "string") await saveSettings({ download_dir: dir });
+              }}
+            >
+              Change
+            </button>
+          </div>
+          <Count label="Files at the same time" max={16} value={s().max_concurrent} onChange={(n) => void saveSettings({ max_concurrent: n })} />
+          <Count label="Connections per network, at most" max={64} value={s().connections_per_network} onChange={(n) => void saveSettings({ connections_per_network: n })} />
+          <label class="set">
+            <span>
+              Speed limit for everything
+              <small classList={{ bad: bad() }}>{bad() ? "Use a value like 500k or 2m" : "For example 500k or 2m; empty for none"}</small>
+            </span>
             <input
               type="text"
-              placeholder="off"
+              placeholder="none"
               value={s().speed_limit ? rate(s().speed_limit).replace("/s", "") : ""}
               onChange={(e) => {
-                const r = e.currentTarget.value.trim() ? parseRate(e.currentTarget.value) : 0;
-                if (r == null) say("Speed limit: use a value like 500k or 2m.", true);
-                else void saveSettings({ speed_limit: r });
+                const r = e.currentTarget.value.trim() ? parseRate(e.currentTarget.value.replace(/\s/g, "")) : 0;
+                setBad(r == null);
+                if (r != null) void saveSettings({ speed_limit: r });
               }}
             />
           </label>
         </section>
 
         <section>
-          <h3 class="lbl">Networks</h3>
-          <div class="seg" role="radiogroup" aria-label="Which networks to use" onKeyDown={radioKeys}>
+          <h3>Networks</h3>
+          <div class="choice" role="radiogroup" aria-label="Which networks to use" onKeyDown={radioKeys}>
             <button role="radio" aria-checked={mode() === "auto"} onClick={() => setNetworks({ mode: "auto" })}>
-              Automatic
-            </button>
-            <button role="radio" aria-checked={mode() === "system"} onClick={() => setNetworks({ mode: "system" })}>
-              System route
+              All of them
             </button>
             <button role="radio" aria-checked={mode() === "only"} onClick={() => setNetworks({ mode: "only", names: chosen() })}>
-              Choose
+              The ones I pick
+            </button>
+            <button role="radio" aria-checked={mode() === "system"} onClick={() => setNetworks({ mode: "system" })}>
+              Let the system decide
             </button>
           </div>
-          <p class="note">
-            <Show when={mode() === "auto"}>
-              Uses every network that has its own way out. With one network, or while a VPN is on, routing is left to the system so nothing goes around the VPN.
-            </Show>
-            <Show when={mode() === "system"}>Leaves routing to the operating system. One network at a time.</Show>
-            <Show when={mode() === "only"}>
-              Uses exactly the networks you tick. A ticked adapter is used directly, even while a VPN is on.
-            </Show>
+          <p>
+            <Show when={mode() === "auto"}>Every network with its own way out is used. With a single network, or while a VPN is on, the system decides, so nothing goes around the VPN.</Show>
+            <Show when={mode() === "system"}>One network at a time, the one the system prefers.</Show>
+            <Show when={mode() === "only"}>Only these are used, directly, even while a VPN is on.</Show>
           </p>
-          <ul class="ifaces">
-            <For each={usable()}>
-              {(i) => (
-                <li>
-                  <Show when={mode() === "only"} fallback={<span class="tag" classList={{ on: i.has_gateway }}>{i.has_gateway ? "[UP ]" : "[LAN]"}</span>}>
-                    <button class="switch" role="switch" aria-checked={chosen().includes(i.name)} aria-label={`Use ${i.label}`} onClick={() => toggleNet(i.name)}>
-                      <span aria-hidden="true">{chosen().includes(i.name) ? "[ON ]" : "[OFF]"}</span>
-                    </button>
-                  </Show>
-                  <span class="ifname">
-                    <b>{i.label}</b>
-                    <small>
-                      {i.medium}
-                      {i.link_bps ? ` · ${(i.link_bps / 1e6).toFixed(0)} Mbit` : ""}
-                      {i.has_gateway ? "" : " · no way out"}
-                    </small>
-                  </span>
-                  <input
-                    type="text"
-                    class="lim"
-                    placeholder="no limit"
-                    aria-label={`Speed limit for ${i.label}`}
-                    value={s().network_limits[i.name] ? rate(s().network_limits[i.name]).replace("/s", "") : ""}
-                    onChange={(e) => {
-                      const r = e.currentTarget.value.trim() ? parseRate(e.currentTarget.value) : 0;
-                      if (r == null) return say("Network limit: use a value like 500k or 2m.", true);
-                      const limits = { ...s().network_limits };
-                      if (r) limits[i.name] = r;
-                      else delete limits[i.name];
-                      void saveSettings({ network_limits: limits });
-                    }}
-                  />
-                </li>
-              )}
-            </For>
-          </ul>
+          <Show when={mode() === "only"}>
+            <For each={usable()}>{(i) => <Toggle on={chosen().includes(i.name)} label={i.has_gateway ? i.label : `${i.label}, no way out`} onChange={() => toggleNet(i.name)} />}</For>
+          </Show>
         </section>
 
         <section>
-          <h3 class="lbl">Browser</h3>
+          <h3>Browser</h3>
           <Show when={bridge()} keyed>
             {(b) => (
               <>
-                <p class="note">
-                  <Show when={b.port} fallback="The browser link is off: its port is taken by another program.">
-                    Listening on 127.0.0.1:{b.port}, reachable from this computer only. Paste this code into the extension to pair it:
-                  </Show>
-                </p>
-                <div class="pathrow">
-                  <code class="token">{b.token}</code>
-                  <button onClick={() => navigator.clipboard.writeText(b.token).then(() => say("Pairing code copied."))}>Copy</button>
-                </div>
-                <Switch
+                <Show when={b.port} fallback={<p>The link to the browser is off: another program uses its port.</p>}>
+                  <div class="set">
+                    <span>
+                      Pairing code for the extension
+                      <small class="code">{b.token}</small>
+                    </span>
+                    <button onClick={() => navigator.clipboard.writeText(b.token).then(() => say("Pairing code copied."))}>Copy</button>
+                  </div>
+                </Show>
+                <Toggle
                   on={b.autostart}
                   label="Start links from the browser right away"
                   onChange={(on) => void api.setBridgeAutostart(on).then(() => api.bridge().then(setBridge))}
@@ -232,8 +179,8 @@ export function Setup() {
         </section>
 
         <section>
-          <h3 class="lbl">Look</h3>
-          <div class="seg" role="radiogroup" aria-label="Theme" onKeyDown={radioKeys}>
+          <h3>Look</h3>
+          <div class="choice" role="radiogroup" aria-label="Theme" onKeyDown={radioKeys}>
             <button role="radio" aria-checked={theme() === "dark"} onClick={() => setTheme("dark")}>
               Dark
             </button>
@@ -241,17 +188,9 @@ export function Setup() {
               Light
             </button>
           </div>
-          <div class="swatches" role="radiogroup" aria-label="Accent colour" onKeyDown={radioKeys}>
-            <For each={ACCENTS}>
-              {(a) => (
-                <button role="radio" aria-checked={accent() === a} data-swatch={a} onClick={() => setAccent(a)}>
-                  <i aria-hidden="true" /> {a}
-                </button>
-              )}
-            </For>
-          </div>
-          <Switch on={reducedMotion()} label="Reduce motion" onChange={setReducedMotion} />
+          <Toggle on={reducedMotion()} label="Hold the lines still" onChange={setReducedMotion} />
         </section>
+        <p class="version">Confluo {version}</p>
       </div>
     </div>
   );

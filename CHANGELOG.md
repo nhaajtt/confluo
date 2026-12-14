@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+A new window
+- The whole window is the download: every network enters from the left as a band of lines, they join, and
+  run on into the files on the right. A band is as wide as its share of the speed, and a file fills exactly
+  where its data is being written, in the colour of the network that brought it.
+- Click a network to cut it off or let it back in, even in the middle of a download. The slider under it
+  limits how fast it may go.
+- Click a file to open it where it stands: what holds the speed back, the last minute, what each network brought.
+- One field takes links, several links at once, mirrors, and a few words such as `pause all` or `limit 2m`.
+- When a server refuses a link, the window says why in plain words.
+- The choice of accent colour is gone. Dark and light stay.
+
 ## 0.2.1
 
 - Downloads over HTTPS agree on their keys in a way that also resists a future quantum computer, with every

@@ -25,7 +25,7 @@ underneath when it is not obvious.
 | The download list, settings, what is saved | `crates/confluo-engine/src/manager.rs` |
 | Network interfaces and binding sockets to them | `crates/confluo-net/` |
 | The browser bridge | `crates/confluo-bridge/` and `extension/` |
-| The window | `app/src/`: `App.tsx` layout, `command.tsx`, `list.tsx`, `detail.tsx`, `setup.tsx`, `flow.tsx` and `canvas.tsx` charts, `store.ts` state, `api.ts` the only file that talks to Rust |
+| The window | `app/src/`: `App.tsx` layout, `lines.ts` the drawing of the lines (WebGL), `nets.tsx` the networks on the left, `files.tsx` the files on the right, `chart.tsx`, `setup.tsx`, `actions.ts` what the link field understands, `store.ts` state, `api.ts` the only file that talks to Rust |
 | What the window may ask Rust to do | `app/src-tauri/src/main.rs` (one function per command) |
 
 A new kind of misbehaving server for the tests goes into `crates/confluo-testsrv` as a `Behavior`

@@ -59,13 +59,18 @@ export const VERDICTS: Record<Verdict, string> = {
   user_limit: "Your speed limit is the limit",
 };
 
-export const STATUS_TAG: Record<Item["status"], string> = {
-  queued: "WAIT",
-  running: "RUN",
-  paused: "HOLD",
-  completed: "DONE",
-  failed: "FAIL",
-};
+/// "20.1" and "MiB/s" apart, so the number can be set large.
+export function split(n: number): [string, string] {
+  const [value = "0", unit = "B/s"] = rate(n).split(" ");
+  return [value, unit];
+}
+
+export function clock(secs: number | null): string {
+  if (!secs) return "";
+  const at = new Date(secs * 1000);
+  const today = at.toDateString() === new Date().toDateString();
+  return at.toLocaleString([], today ? { hour: "2-digit", minute: "2-digit" } : { month: "short", day: "numeric" });
+}
 
 /// Splits pasted text into links. A line may hold a link and its mirrors separated by " | ".
 export function parseLinks(text: string): string[][] {

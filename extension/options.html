@@ -4,22 +4,25 @@
     <meta charset="utf-8" />
     <title>Confluo</title>
     <style>
-      :root { color-scheme: dark; }
-      body { margin: 0; padding: 16px; width: 320px; background: #0b0b0d; color: #dadbdf; font: 13px/1.45 system-ui, sans-serif; }
-      h1 { font: 700 13px ui-monospace, Consolas, monospace; letter-spacing: 0.14em; color: #fff; margin: 0 0 12px; }
-      label { display: block; margin: 12px 0 4px; font: 11px ui-monospace, Consolas, monospace; letter-spacing: 0.08em; text-transform: uppercase; color: #858990; }
-      input[type="text"] { width: 100%; box-sizing: border-box; background: #0b0b0d; color: #fff; border: 1px solid #212327; border-radius: 4px; padding: 7px 9px; font: 12px ui-monospace, Consolas, monospace; }
-      .check { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; text-transform: none; letter-spacing: 0; font: 13px/1.4 system-ui, sans-serif; color: #dadbdf; }
-      button { margin-top: 12px; background: #fff; color: #0a0a0a; border: 0; border-radius: 4px; padding: 7px 14px; font: 600 12px ui-monospace, Consolas, monospace; cursor: pointer; }
-      :focus-visible { outline: 2px solid #ff7a17; outline-offset: 2px; }
-      #state { margin-top: 12px; font: 12px ui-monospace, Consolas, monospace; color: #858990; }
-      #state.ok { color: #39d98a; }
-      #state.bad { color: #ff5d5d; }
-      p { color: #858990; font-size: 12px; margin: 6px 0 0; }
+      :root { color-scheme: dark light; --ground: #0c0d0e; --raised: #24282b; --ink: #eff1f1; --soft: #a3adb1; --accent: #ff6a33; --on-accent: #0c0d0e; }
+      @media (prefers-color-scheme: light) { :root { --ground: #e9eded; --raised: #d5dbdb; --ink: #14181a; --soft: #515c60; --accent: #c8410b; --on-accent: #fff; } }
+      body { margin: 0; padding: 22px; width: 340px; background: var(--ground); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+      h1 { font-size: 24px; line-height: 1; letter-spacing: -0.03em; margin: 0 0 20px; }
+      label { display: block; font-weight: 600; }
+      input[type="text"] { width: 100%; box-sizing: border-box; margin-top: 8px; background: var(--raised); color: var(--ink); border: 0; padding: 11px 12px; font: inherit; }
+      input::placeholder { color: var(--soft); opacity: 1; }
+      .check { display: flex; gap: 10px; align-items: flex-start; margin-top: 16px; font-weight: 400; }
+      .check input { width: 18px; height: 18px; margin: 1px 0 0; flex: none; accent-color: var(--accent); }
+      button { margin-top: 20px; background: var(--accent); color: var(--on-accent); border: 0; padding: 11px 20px; font: inherit; font-weight: 600; cursor: pointer; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      #state { margin-top: 14px; color: var(--soft); }
+      #state.ok { color: var(--ink); }
+      #state.bad { color: var(--accent); }
+      p { color: var(--soft); margin: 6px 0 0 28px; }
     </style>
   </head>
   <body>
-    <h1>CONFLUO</h1>
+    <h1>Confluo</h1>
     <label for="token">Pairing code</label>
     <input id="token" type="text" autocomplete="off" spellcheck="false" placeholder="from Confluo, Setup, Browser" />
     <label class="check"><input id="capture" type="checkbox" /> <span>Hand new downloads to Confluo</span></label>
