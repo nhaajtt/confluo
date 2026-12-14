@@ -67,6 +67,11 @@ pub struct Config {
     pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     /// Which proxy links go through; `None` connects directly.
     pub proxy: Option<Arc<crate::proxy::Proxies>>,
+    /// Look for published hashes, signatures and attestations beside the file or in its
+    /// store's own index (see [`crate::proof::lookup`]).
+    pub lookups: bool,
+    /// Refuse a connection that does not use a post-quantum key exchange.
+    pub post_quantum_only: bool,
 }
 
 impl Default for Config {
@@ -89,6 +94,8 @@ impl Default for Config {
             map_cells: 256,
             tls: None,
             proxy: None,
+            lookups: false,
+            post_quantum_only: false,
         }
     }
 }
@@ -104,7 +111,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    Completed { path: PathBuf, size: u64 },
+    Completed { path: PathBuf, size: u64, proof: crate::proof::Proof },
     Paused,
     Cancelled,
 }

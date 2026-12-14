@@ -61,7 +61,7 @@ pub async fn run(spec: Spec) -> Run {
 
 /// The finished file's path, after checking its bytes against the server's `seed`.
 pub fn assert_file(run: &Run, seed: u64, size: u64) -> std::path::PathBuf {
-    let Ok(Outcome::Completed { path, size: got }) = &run.result else {
+    let Ok(Outcome::Completed { path, size: got, .. }) = &run.result else {
         panic!("not completed: {:?}", run.result)
     };
     assert_eq!(*got, size);

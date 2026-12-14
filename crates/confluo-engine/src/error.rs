@@ -39,6 +39,9 @@ pub enum Error {
         /// Where the file that did not match was kept, under a name that says so.
         kept: Option<std::path::PathBuf>,
     },
+    /// "Only post-quantum connections" is on and this connection would not be one.
+    #[error("only post-quantum connections are allowed, and {0}")]
+    NotPostQuantum(String),
     #[error("no usable network interface")]
     NoRoute,
     #[error("the server kept failing: {0}")]

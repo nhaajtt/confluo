@@ -120,6 +120,8 @@ struct Ctx {
     spare: Mutex<Vec<(Option<BindSpec>, Conn)>>,
     /// The authority behind a connection that is not a public one, once seen.
     read_by: Mutex<Option<String>>,
+    /// Which link wrote which stretch of the file (for repair by piece).
+    provenance: Mutex<crate::proof::repair::Provenance>,
     /// The file is not a web page, so a web page in its place is a sign-in page of a network.
     guard_sign_in: bool,
 }
@@ -372,12 +374,20 @@ async fn fetch(
 
     // Hands the buffered bytes to the disk thread, never past the lease's current end
     // (it moves down when another connection takes over the tail).
-    async fn flush(ctx: &Ctx, lease: &Lease, buf: &mut BytesMut, buf_at: &mut u64, rate: f64) -> Result<()> {
+    async fn flush(
+        ctx: &Ctx,
+        lease: &Lease,
+        buf: &mut BytesMut,
+        buf_at: &mut u64,
+        rate: f64,
+        source: usize,
+    ) -> Result<()> {
         let mut data = buf.split().freeze();
         let keep = lease.end().saturating_sub(*buf_at).min(data.len() as u64) as usize;
         data.truncate(keep);
         if keep > 0 {
             ctx.writer.write(*buf_at, data).await.map_err(Error::Disk)?;
+            ctx.provenance.lock().unwrap().note(*buf_at, keep as u64, source);
             *buf_at += keep as u64;
             lease.pos.store(*buf_at, Ordering::Release);
         }
@@ -437,14 +447,14 @@ async fn fetch(
             let now = Instant::now();
             if buf.len() >= chunk || now.duration_since(flushed_at) >= Duration::from_millis(500) {
                 flushed_at = now;
-                flush(ctx, lease, &mut buf, &mut buf_at, meter.rate(now)).await?;
+                flush(ctx, lease, &mut buf, &mut buf_at, meter.rate(now), source).await?;
             }
         }
         Ok(())
     }
     .await;
     // Keep what arrived even when the stream broke: those bytes need not be fetched again.
-    let flushed = flush(ctx, lease, &mut buf, &mut buf_at, meter.rate(Instant::now())).await;
+    let flushed = flush(ctx, lease, &mut buf, &mut buf_at, meter.rate(Instant::now()), source).await;
     streamed?;
     flushed?;
 
@@ -527,6 +537,7 @@ pub async fn download(
     on_snapshot: &mut (dyn FnMut(Snapshot) + Send),
 ) -> Result<Outcome> {
     let primary_url = spec.urls.first().cloned().ok_or_else(|| Error::InvalidUrl("no url".into()))?;
+    let travel = Arc::new(crate::proof::travel::Travel::default());
     let opts = RequestOptions {
         user_agent: cfg.user_agent.clone(),
         headers: spec.headers.clone(),
@@ -535,6 +546,9 @@ pub async fn download(
         proxy: cfg.proxy.clone(),
         connect_timeout: cfg.connect_timeout,
         header_timeout: cfg.header_timeout,
+        confine: false,
+        post_quantum_only: cfg.post_quantum_only,
+        travel: Some(travel.clone()),
     };
     let (mut cmd_closed, mut routes_closed) = (false, false);
     let mut notes: Vec<String> = Vec::new();
@@ -637,6 +651,32 @@ pub async fn download(
         }
     };
     notes.clear();
+    // Lookups for published hashes run beside the download and never hold it up.
+    let lookup = cfg.lookups.then(|| {
+        let names: Vec<String> = [name::from_url(&primary_url), primary.file_name.clone()]
+            .into_iter()
+            .flatten()
+            .fold(Vec::new(), |mut v, n| {
+                if !v.contains(&n) {
+                    v.push(n);
+                }
+                v
+            });
+        let (link, header, base) = (primary_url.clone(), primary.link.clone(), opts.clone());
+        let bind = head
+            .as_ref()
+            .map(|(b, _)| b.clone())
+            .unwrap_or_else(|| routes_rx.borrow().first().and_then(|r| r.bind.clone()));
+        tokio::spawn(async move {
+            let wants = crate::proof::lookup::Wants::default();
+            tokio::time::timeout(
+                Duration::from_secs(25),
+                crate::proof::lookup::discover(&link, &names, header.as_deref(), bind, &base, &wants),
+            )
+            .await
+            .ok()
+        })
+    });
 
     std::fs::create_dir_all(&spec.dir).map_err(Error::Disk)?;
     let (paths, mut resumed) = plan_paths(&spec, &primary);
@@ -730,6 +770,7 @@ pub async fn download(
         whole,
         spare: Mutex::new(spare),
         read_by: Mutex::new(None),
+        provenance: Mutex::default(),
         guard_sign_in: crate::probe::expects_a_file(Some(&paths.name)),
         cfg: cfg.clone(),
     });
@@ -752,7 +793,10 @@ pub async fn download(
         .checksum
         .clone()
         .or_else(|| primary.sha256.clone().map(|hex| Checksum { algorithm: Algorithm::Sha256, hex }));
-    let mut hasher = expected.as_ref().filter(|_| !whole).map(|c| hash::Incremental::new(c.algorithm));
+    // With lookups on, the SHA-256 of the file is taken on the way even when nothing says what
+    // it should be yet: what the lookups find is compared with it at the end.
+    let hash_alg = expected.as_ref().map(|c| c.algorithm).or(cfg.lookups.then_some(Algorithm::Sha256));
+    let mut hasher = hash_alg.filter(|_| !whole).map(hash::Incremental::new);
     let mut hash_job: Option<tokio::task::JoinHandle<std::io::Result<hash::Incremental>>> = None;
 
     // ---- Supervise. ----
@@ -1248,10 +1292,54 @@ pub async fn download(
             let total = size.unwrap_or_else(|| ctx.final_size.load(Ordering::Acquire));
             writer.sync().await.map_err(Error::Disk)?;
             writer.close().await;
-            if let Some(expected) = expected {
+            let found = collect(lookup, &cfg).await;
+            let mut repair_findings = Vec::new();
+            if let (Some((pieces, at)), Some(total)) = (&found.pieces, size.filter(|_| !whole))
+                && pieces.covers(total)
+            {
+                finish(Phase::Verifying, on_snapshot, total, Some(total));
+                let urls: Vec<Url> = ctx
+                    .sources
+                    .iter()
+                    .filter(|s| !s.reserve && !s.dead.load(Ordering::Relaxed))
+                    .map(|s| s.current.lock().unwrap().clone())
+                    .collect();
+                let hosts: Vec<String> = ctx
+                    .sources
+                    .iter()
+                    .map(|s| {
+                        let u = &s.requested;
+                        format!(
+                            "{}{}",
+                            u.host_str().unwrap_or(""),
+                            u.port().map(|p| format!(":{p}")).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                let prov = ctx.provenance.lock().unwrap().clone();
+                let bind = routes_rx.borrow().first().and_then(|r| r.bind.clone());
+                let report = crate::proof::repair::run(
+                    &paths.part,
+                    total,
+                    pieces,
+                    &crate::proof::repair::Sources { urls: &urls, hosts: &hosts },
+                    &prov,
+                    bind,
+                    &ctx.opts,
+                )
+                .await
+                .map_err(Error::Disk)?;
+                if report.changed {
+                    // The front that was hashed on the way is no longer what is on disk.
+                    hasher = None;
+                    hash_job = None;
+                }
+                repair_findings = crate::proof::words::repair(&report, at);
+            }
+            let mut file_sha256: Option<String> = None;
+            if let Some(alg) = hash_alg {
                 finish(Phase::Verifying, on_snapshot, total, Some(total));
                 let part = paths.part.clone();
-                let alg = expected.algorithm;
                 let io = |e: tokio::task::JoinError| Error::Disk(std::io::Error::other(e));
                 // The front was hashed on the way; only the rest is read now.
                 let carried = match hash_job.take() {
@@ -1269,7 +1357,8 @@ pub async fn download(
                 .map_err(io)?
                 .or_else(|e| if incremental { Ok(String::new()) } else { Err(e) })
                 .map_err(Error::Disk)?;
-                if actual != expected.hex && incremental {
+                let want = expected.as_ref().map(|c| c.hex.clone());
+                if want.as_ref().is_some_and(|w| *w != actual) && incremental {
                     // Bytes that were hashed may have been written over since: look again
                     // from the start before calling a file wrong.
                     actual = tokio::task::spawn_blocking(move || hash::file_digest(&part, alg, |_| {}))
@@ -1277,7 +1366,7 @@ pub async fn download(
                         .map_err(io)?
                         .map_err(Error::Disk)?;
                 }
-                if actual != expected.hex {
+                if let Some(expected) = expected.as_ref().filter(|c| c.hex != actual) {
                     // Nothing says which bytes are wrong, but the file is not thrown away: it
                     // is kept under a name that cannot be opened by mistake, and the list
                     // offers to fetch it again.
@@ -1289,9 +1378,14 @@ pub async fn download(
                     if kept.is_none() {
                         let _ = std::fs::remove_file(&paths.part);
                     }
-                    return Err(Error::Integrity { expected: expected.hex, actual, kept });
+                    return Err(Error::Integrity { expected: expected.hex.clone(), actual, kept });
+                }
+                if alg == Algorithm::Sha256 {
+                    file_sha256 = Some(actual);
                 }
             }
+            let proof =
+                settle(&spec, &primary, &paths.part, file_sha256, found, repair_findings, &travel).await?;
             // The name was free when the download started; it may not be any more, and
             // another program may take it this very moment. The move never replaces.
             let (from, dir, name) = (paths.part.clone(), spec.dir.clone(), paths.name.clone());
@@ -1301,15 +1395,21 @@ pub async fn download(
                 .map_err(Error::Disk)?;
             disk::mark_from_internet(&dest, &primary.url);
             journal::remove(&paths.journal);
-            Ok(Outcome::Completed { path: dest, size: total })
+            Ok(Outcome::Completed { path: dest, size: total, proof })
         }
         Ok(Command::Cancel) => {
+            if let Some(l) = &lookup {
+                l.abort();
+            }
             writer.close().await;
             journal::remove(&paths.journal);
             let _ = std::fs::remove_file(&paths.part);
             Ok(Outcome::Cancelled)
         }
         Ok(Command::Pause) | Err(_) => {
+            if let Some(l) = &lookup {
+                l.abort();
+            }
             // Keep everything that is safely on disk so the next run continues from here.
             if !whole && let Ok(durable) = writer.sync().await {
                 let _ = journal::save(&paths.journal, &journal_of(durable));
@@ -1321,6 +1421,62 @@ pub async fn download(
             stop.map(|_| Outcome::Paused)
         }
     }
+}
+
+/// What the lookups found. Lookups not done a few seconds after the last byte are given up on.
+async fn collect(
+    lookup: Option<tokio::task::JoinHandle<Option<crate::proof::Discovery>>>,
+    cfg: &Config,
+) -> crate::proof::Discovery {
+    let mut found = crate::proof::Discovery { off: !cfg.lookups, ..Default::default() };
+    if let Some(handle) = lookup {
+        let abort = handle.abort_handle();
+        match tokio::time::timeout(Duration::from_secs(6), handle).await {
+            Ok(Ok(Some(d))) => found = d,
+            _ => {
+                abort.abort();
+                found.problems.push("the lookups for published hashes did not finish in time".into());
+            }
+        }
+    }
+    found
+}
+
+/// Compares the finished file with every hash that was found, and words the result.
+async fn settle(
+    spec: &Spec,
+    primary: &Probe,
+    part: &Path,
+    file_sha256: Option<String>,
+    found: crate::proof::Discovery,
+    repaired: Vec<crate::proof::Finding>,
+    travel: &crate::proof::travel::Travel,
+) -> Result<crate::proof::Proof> {
+    use crate::proof::{self, Finding, Kind};
+    let host = primary.url.host_str().unwrap_or("the server").to_string();
+    let (path, entered, header) =
+        (part.to_path_buf(), spec.checksum.is_some(), spec.checksum.is_none() && primary.sha256.is_some());
+    let (mut findings, off) = tokio::task::spawn_blocking(move || {
+        let have = proof::Have {
+            path: &path,
+            sha256: file_sha256,
+            entered_matched: entered,
+            header_matched: header,
+            host: &host,
+        };
+        proof::judge(&have, &found).map(|f| (f, found.off))
+    })
+    .await
+    .map_err(|e| Error::Disk(std::io::Error::other(e)))?
+    .map_err(Error::Disk)?;
+    findings.splice(0..0, repaired);
+    if !proof::shows_something(&findings) {
+        findings.insert(0, proof::nothing_line(off));
+    }
+    if let Some(t) = travel.tally().sentence() {
+        findings.push(Finding::new(Kind::Travelled, t));
+    }
+    Ok(proof::Proof { findings })
 }
 
 #[cfg(test)]

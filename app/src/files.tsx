@@ -136,6 +136,11 @@ function File(props: { it: Item }) {
           <button onClick={() => api.reveal(it().id).catch((e) => say(String(e), true))}>Show in folder</button>
         </Show>
       </div>
+      <Show when={it().status === "completed" && it().proof?.findings.length}>
+        <ul class="proof" aria-label="What was checked">
+          <For each={it().proof.findings}>{(f) => <li data-kind={f.kind}>{f.text}</li>}</For>
+        </ul>
+      </Show>
       <Show when={open()}>
         <More it={it()} />
       </Show>

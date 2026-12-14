@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Proof of what you got
+- Under a finished file: what was shown about it and by whom (a checksum you entered, a hash a store or the same server lists, a Metalink), and what could not be checked. Lookups go only to the link's host or the store's own API, carry nothing of the link, and can be switched off. Metalink piece hashes repair bad pieces and name the address that sent them.
+
 Faults fixed
 - HTTPS trusts what the system trusts (the platform verifier, so company scanners and private authorities work once the PC trusts them) and says "This connection is read by <name>" when a non-public authority vouches for it.
 - Proxies: Windows settings and PAC scripts, the proxy variables elsewhere, or one entered by hand; `https` goes through a CONNECT tunnel, a password is stored sealed, `--proxy` and `--no-proxy` in the command line.
@@ -9,7 +12,7 @@ Faults fixed
 - Links with `user:password@` or a signed query are sealed in the saved list and shown with the secret hidden; older lists are converted.
 - A file that fails its checksum is kept as `<name>.does-not-match` with a "Fetch again" button instead of being deleted. Only `Repr-Digest` and `X-Checksum-Sha256` are believed as server digests.
 - A mirror is mixed in only when it shows the same strong digest; a look-alike is a spare, used when the main links keep failing.
-- Hashing runs while the file downloads, so the wait at the end is shorter.
+- Hashing runs while the file downloads. Measured on this PC (2 GiB over loopback at 120 MB/s, release builds, three runs each): the checksum added a median of 1.1 s to the download in 0.3.0 and 0.1 s now. The runs vary by a second or more, so read it as "shorter", not as an exact figure.
 - One connection budget per gateway; the link to the browser keeps trying when its port is taken; one unreadable row no longer loses the whole list; two downloads naming the same file no longer replace each other.
 - UTF-8 in `Content-Disposition` and `Location`, `filename="a;b.zip"`, and a `Retry-After` date are read correctly.
 - Through a proxy a public site still cannot send a download to a machine nearby: the address a redirect names is judged itself (literal addresses in every spelling, IPv4-mapped IPv6, `localhost`, single names such as `nas`, `.local`, `.lan`, `.home.arpa`, `.internal`). A proxy script is told only the host, never the path or a login in the link. A proxy address that cannot be used stops downloads with the reason instead of going around it. A proxy script that never answers no longer holds a download for ever. The proxy's login is never replaced by a header from outside, and the link's own password never reaches a proxy.

@@ -81,6 +81,10 @@ pub struct Behavior {
     /// After those, this many go silent for good in the handshake (a route that
     /// swallows packets).
     pub handshake_silent: u32,
+    /// Static documents by exact path (a checksum list, a Metalink): answered with 200.
+    pub documents: HashMap<String, Vec<u8>>,
+    /// Paths that always answer with this status.
+    pub fail_paths: HashMap<String, u16>,
 }
 
 impl Default for Behavior {
@@ -114,6 +118,8 @@ impl Default for Behavior {
             redirect_to: None,
             handshake_resets: 0,
             handshake_silent: 0,
+            documents: HashMap::new(),
+            fail_paths: HashMap::new(),
         }
     }
 }
@@ -128,6 +134,8 @@ pub struct Stats {
     pub peak_active: AtomicUsize,
     pub connections: AtomicU64,
     pub by_client: Mutex<HashMap<IpAddr, u64>>,
+    /// Every request as `path?query cookie=<sent> auth=<sent>`, in order.
+    pub seen: Mutex<Vec<String>>,
 }
 
 impl Stats {
@@ -405,6 +413,11 @@ async fn handle(
     stats.requests.fetch_add(1, Ordering::Relaxed);
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    stats.seen.lock().unwrap().push(format!(
+        "{path}?{query} cookie={} auth={}",
+        req.headers().contains_key(header::COOKIE),
+        req.headers().contains_key(header::AUTHORIZATION)
+    ));
 
     // Take a snapshot and consume one-shot fault counters under the lock.
     let (b, fail) = {
@@ -485,7 +498,19 @@ async fn handle(
             .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-ns-proxy-autoconfig"));
         return Ok(r);
     }
-    if !path.starts_with("/file") {
+    if let Some(code) = b.fail_paths.get(&path).and_then(|c| StatusCode::from_u16(*c).ok()) {
+        return Ok(empty(code));
+    }
+    if let Some(doc) = b.documents.get(&path) {
+        let (tx, rx) = mpsc::channel(1);
+        let len = doc.len() as u64;
+        let _ = tx.try_send(Ok(Bytes::from(doc.clone())));
+        return Ok(Response::new(ChanBody { rx, len: Some(len) }));
+    }
+    // A list or signature beside the file that the test did not provide is not there.
+    let beside =
+        [".sha256", ".meta4", ".sigstore.json", ".sigstore", ".minisig"].iter().any(|e| path.ends_with(e));
+    if !path.starts_with("/file") || beside || path.ends_with("/SHA256SUMS") {
         return Ok(empty(StatusCode::NOT_FOUND));
     }
     if let Some(token) = &b.token {
@@ -803,6 +828,16 @@ impl Pki {
 
     /// Like [`Pki::new`], with a server certificate for all of `names`.
     pub fn with_names(ca_name: &str, names: &[&str]) -> Self {
+        Self::build(ca_name, names, false)
+    }
+
+    /// A server that only offers the classical X25519 key exchange (a site that has not
+    /// adopted a post-quantum one).
+    pub fn classical(ca_name: &str) -> Self {
+        Self::build(ca_name, &["localhost"], true)
+    }
+
+    fn build(ca_name: &str, names: &[&str], classical_only: bool) -> Self {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
         let ca_key = KeyPair::generate().expect("key");
         let mut ca_params = CertificateParams::new(Vec::new()).expect("params");
@@ -814,7 +849,11 @@ impl Pki {
             .expect("params")
             .signed_by(&leaf_key, &Issuer::new(ca_params, ca_key))
             .expect("leaf");
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if classical_only {
+            provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519);
+        }
+        let provider = Arc::new(provider);
         let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("versions")

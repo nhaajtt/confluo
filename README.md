@@ -204,6 +204,44 @@ routing and parallel flows.
 - With a VPN active, automatic mode leaves routing to the system so traffic does not go around the
   VPN. Choosing an adapter by hand overrides that, and the app says so.
 
+## Proof of what you got
+
+Under a finished file Confluo says what was shown about it, by whom, and no more. It never says
+"safe".
+
+- "Matches the checksum you entered" - your own checksum.
+- "Matches the hash <store> lists for this file" - a store's own index (GitHub release digests,
+  Hugging Face file lists, PyPI, npm) agrees with the file.
+- "Matches the hash listed in <list> ... That shows the whole file arrived, not who made it" - a
+  `Repr-Digest` header, `<file>.sha256`, `SHA256SUMS` or a Metalink on the same server. The same
+  server states both the file and the hash, so this proves a complete transfer, not an honest
+  publisher.
+- "Does not match the hash listed in ..." - a list disagrees. The file is kept (a list can be stale);
+  your own checksum or a `Repr-Digest` mismatch still keeps it as `<name>.does-not-match`.
+- "Not checked: ..." - a lookup could not run (offline, the server did not answer). It is never
+  shown as passed. "Nothing to check it against." means nothing was found.
+- A Metalink with piece hashes (RFC 5854) makes repair by piece possible: the pieces of the finished
+  file are checked, only the bad ones are fetched again from another address, and the address that
+  sent bad pieces is named.
+
+### What Confluo asks besides your link
+
+Only while a file is downloading, and only when "Look for published hashes and signatures" is on
+(Setup, on by default; `--no-lookups` on the command line):
+
+- the host of your link: `<link>.sha256`, `SHA256SUMS` in the same folder, `<link>.meta4` or the
+  Metalink named by the `Link` header of the answer;
+- for links to GitHub releases, Hugging Face, PyPI or npm, that store's own API:
+  `api.github.com`, `huggingface.co`, `pypi.org`, `registry.npmjs.org`.
+
+These requests carry no cookie, login, header or query of your link, are never followed to another
+host, use your proxy, your metered-network choices and the "only post-quantum" setting, accept
+documents of at most 512 KiB (4 MiB for a Metalink, 2 MiB for a store) and give up after a few
+seconds, and never hold the download up: the download finishes without them if they are slow.
+Everything a server sends back is treated as hostile: a hash is taken only from a line naming
+exactly the downloaded file, a Metalink is read without any entity or DTD and its mirror
+addresses are never used, and each parser has a fuzz target (`fuzz/`).
+
 ## Benchmarks
 
 Machine: Windows 11, i9-14900KS, 32 GB. Both apps download from `confluo-testsrv` on this machine's

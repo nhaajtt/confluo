@@ -58,6 +58,7 @@ export interface Item {
   finished_at: number | null;
   snapshot: Snapshot | null;
   kept: string | null;
+  proof: { findings: { kind: string; text: string }[] };
 }
 
 export type Networks = { mode: "auto" } | { mode: "system" } | { mode: "only"; names: string[] };
@@ -71,6 +72,8 @@ export interface Settings {
   networks: Networks;
   allow_metered: string[];
   proxy: ProxySettings;
+  proof_lookups: boolean;
+  post_quantum_only: boolean;
 }
 
 export interface ProxySettings {

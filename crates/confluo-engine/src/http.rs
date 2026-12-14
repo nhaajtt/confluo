@@ -46,6 +46,14 @@ pub struct RequestOptions {
     pub tls: Option<Arc<ClientConfig>>,
     /// Which proxy a link goes through; `None` connects directly.
     pub proxy: Option<Arc<crate::proxy::Proxies>>,
+    /// Never follow a redirect to another host or port (the lookups of proofs stay on the
+    /// host the user's link names).
+    pub confine: bool,
+    /// Connections that do not use a post-quantum key exchange are refused, before anything
+    /// is sent over them.
+    pub post_quantum_only: bool,
+    /// Where each connection records how it was encrypted.
+    pub travel: Option<Arc<crate::proof::travel::Travel>>,
 }
 
 impl Default for RequestOptions {
@@ -58,6 +66,9 @@ impl Default for RequestOptions {
             secrets_for: None,
             tls: None,
             proxy: None,
+            confine: false,
+            post_quantum_only: false,
+            travel: None,
         }
     }
 }
@@ -262,6 +273,9 @@ impl Conn {
             }
         }
         let mut read_by = None;
+        if !origin.https && opts.post_quantum_only {
+            return Err(Error::NotPostQuantum("this link is not encrypted".into()));
+        }
         let io: Box<dyn Io> = if origin.https {
             let name = ServerName::try_from(origin.host.trim_matches(['[', ']']).to_string())
                 .map_err(|e| Error::Tls(e.to_string()))?;
@@ -273,8 +287,24 @@ impl Conn {
             if let Some(chain) = stream.get_ref().1.peer_certificates() {
                 read_by = crate::tls::read_by(chain);
             }
+            let group = stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| crate::proof::travel::Group::of(g.name()));
+            if opts.post_quantum_only && !group.as_ref().is_some_and(|g| g.post_quantum) {
+                // Nothing has been sent yet but the server's name; the connection ends here.
+                let named = group.map_or_else(|| "an unknown key exchange".to_string(), |g| g.name);
+                return Err(Error::NotPostQuantum(format!("{} chose {named}", origin.host)));
+            }
+            if let Some(t) = &opts.travel {
+                t.record(group);
+            }
             Box::new(stream)
         } else {
+            if let Some(t) = &opts.travel {
+                t.record_plain();
+            }
             Box::new(tcp)
         };
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
@@ -467,6 +497,13 @@ pub async fn get(
             // answer, and the question alone would tell the local network about it.
             if !started_local && is_local(&next) {
                 return Err(Error::Protocol("refused a redirect to a local address".into()));
+            }
+            if opts.confine
+                && (next.host_str() != url.host_str()
+                    || next.port_or_known_default() != url.port_or_known_default())
+            {
+                *slot = None;
+                return Err(Error::Protocol("a lookup is not followed to another host".into()));
             }
             redirected = true;
             // The redirect body is not read, so this connection cannot be reused.

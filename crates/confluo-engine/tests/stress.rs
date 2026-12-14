@@ -268,7 +268,7 @@ async fn file_larger_than_4_gib_is_exact() {
     let srv = Server::local(Behavior { size, seed: 61, ..Default::default() }).await;
     let dir = tempfile::tempdir_in(std::env::var("CONFLUO_TEST_DIR").unwrap_or_else(|_| ".".into())).unwrap();
     let (result, _) = run(spec(dir.path(), &srv.url()), Config::default(), vec![Route::system()]).await;
-    let Ok(Outcome::Completed { path, size: got }) = result else { panic!("{result:?}") };
+    let Ok(Outcome::Completed { path, size: got, .. }) = result else { panic!("{result:?}") };
     assert_eq!(got, size);
     assert_same(&path, 61, size);
 }

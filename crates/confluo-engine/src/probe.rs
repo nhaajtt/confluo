@@ -29,6 +29,8 @@ pub struct Probe {
     pub file_name: Option<String>,
     /// SHA-256 advertised by the server, lowercase hex.
     pub sha256: Option<String>,
+    /// The `Link` header, which may name a Metalink that describes the file.
+    pub link: Option<String>,
 }
 
 /// A response that is already delivering the file from byte 0, with its connection.
@@ -136,6 +138,7 @@ fn describe(requested: &Url, fetched: &Fetched, last: Option<u64>) -> Result<Pro
         last_modified: http::header_str(resp, "last-modified").map(str::to_owned),
         file_name,
         sha256: advertised_sha256(resp),
+        link: http::header_text(resp, "link").filter(|l| l.len() <= 4096),
     };
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         // `bytes */0`: an empty file cannot satisfy any range.

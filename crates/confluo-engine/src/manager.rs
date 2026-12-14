@@ -58,6 +58,11 @@ pub struct Settings {
     /// Metered networks (by name) the user let automatic mode use.
     pub allow_metered: Vec<String>,
     pub proxy: ProxySettings,
+    /// Look for published hashes and signatures beside a file or in its store's own index
+    /// (see the README, "What Confluo asks besides your link").
+    pub proof_lookups: bool,
+    /// Refuse every connection that does not use a post-quantum key exchange.
+    pub post_quantum_only: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +76,8 @@ impl Default for Settings {
             networks: Networks::Auto,
             allow_metered: Vec::new(),
             proxy: ProxySettings::default(),
+            proof_lookups: true,
+            post_quantum_only: false,
         }
     }
 }
@@ -143,6 +150,7 @@ pub struct ItemView {
     pub snapshot: Option<Snapshot>,
     /// A finished file that did not match its checksum, kept under a name that says so.
     pub kept: Option<PathBuf>,
+    pub proof: crate::proof::Proof,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +194,9 @@ struct Record {
     shown_name: String,
     #[serde(default)]
     kept: Option<PathBuf>,
+    /// What the finished file was checked against, and how it travelled.
+    #[serde(default)]
+    proof: crate::proof::Proof,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -233,6 +244,7 @@ impl Item {
             finished_at: r.finished_at,
             snapshot: self.snapshot.clone(),
             kept: r.kept.clone(),
+            proof: r.proof.clone(),
         }
     }
 }
@@ -661,6 +673,7 @@ impl Manager {
                 urls: shown_urls,
                 sealed_urls,
                 kept: None,
+                proof: Default::default(),
                 dir: new.dir.unwrap_or_else(|| st.settings.download_dir.clone()),
                 file_name: new.file_name.filter(|n| !n.trim().is_empty()),
                 headers: public,
@@ -883,6 +896,7 @@ impl Inner {
                     return;
                 }
                 let conns = st.settings.connections_per_network;
+                let (lookups, post_quantum_only) = (st.settings.proof_lookups, st.settings.post_quantum_only);
                 let Some(item) = st.items.iter_mut().find(|i| i.rec.status == Status::Queued) else { return };
                 let urls: Vec<Url> = item.urls.iter().filter_map(|u| Url::parse(u).ok()).collect();
                 let mut headers = item.rec.headers.clone();
@@ -899,6 +913,8 @@ impl Inner {
                     conns_initial: Config::default().conns_initial.min(conns.max(1)),
                     limiter: self.limiter.clone(),
                     proxy: Some(self.proxies.lock().unwrap().clone()),
+                    lookups,
+                    post_quantum_only,
                     ..Config::default()
                 };
                 let (tx, rx) = watch::channel(Command::Run);
@@ -935,7 +951,8 @@ impl Inner {
                     item.control = None;
                     item.snapshot = None;
                     match result {
-                        Ok(Outcome::Completed { path, size }) => {
+                        Ok(Outcome::Completed { path, size, proof }) => {
+                            item.rec.proof = proof;
                             item.rec.status = Status::Completed;
                             // A finished file has no more use for the whole link.
                             item.rec.sealed_urls = None;

@@ -27,6 +27,7 @@ webpki-roots = "1.0.12"
 confluo-net = { version = "0.3.0", path = "../confluo-net" }
 rustls-platform-verifier = "0.7.1"
 x509-parser = "0.18.1"
+roxmltree = "0.21.3"
 
 [dev-dependencies]
 proptest = "1.12.0"

@@ -31,6 +31,8 @@ OPTIONS (get):
       --system            let the operating system choose the route
       --proxy <url>       send everything through this proxy, e.g. http://user:password@proxy:3128
       --no-proxy          connect directly, whatever the system says (default: use the system's proxy)
+      --no-lookups        do not look for published hashes beside the file or in its store's index
+      --post-quantum-only refuse connections that do not use a post-quantum key exchange
       --allow-metered <network>  also use this metered network (automatic mode leaves them out)
       --emulate-links <r,r>  pretend to have networks of these speeds (e.g. 4m,1m); for testing
   -c, --connections <n>   most connections per network (default 32)
@@ -51,6 +53,8 @@ struct Args {
     system: bool,
     proxy: Option<String>,
     no_proxy: bool,
+    no_lookups: bool,
+    post_quantum_only: bool,
     /// Speeds of pretend networks, for testing the scheduler on one machine.
     emulate: Vec<u64>,
     connections: Option<usize>,
@@ -84,6 +88,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         system: false,
         proxy: None,
         no_proxy: false,
+        no_lookups: false,
+        post_quantum_only: false,
         emulate: Vec::new(),
         connections: None,
         limit: 0,
@@ -103,6 +109,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--system" => a.system = true,
             "--proxy" => a.proxy = Some(value("--proxy")?),
             "--no-proxy" => a.no_proxy = true,
+            "--no-lookups" => a.no_lookups = true,
+            "--post-quantum-only" => a.post_quantum_only = true,
             "--emulate-links" => {
                 for part in value("--emulate-links")?.split(',') {
                     a.emulate.push(parse_rate(part).filter(|r| *r > 0).ok_or("bad --emulate-links")?);
@@ -230,6 +238,8 @@ async fn get(args: Args) -> ExitCode {
     let mut cfg = Config {
         give_up_after: args.give_up,
         limiter: Arc::new(Limiter::new(args.limit)),
+        lookups: !args.no_lookups,
+        post_quantum_only: args.post_quantum_only,
         ..Config::default()
     };
     cfg.proxy = Some(Arc::new(match (&args.proxy, args.no_proxy) {
@@ -278,12 +288,13 @@ async fn get(args: Args) -> ExitCode {
         eprintln!();
     }
     match result {
-        Ok(Outcome::Completed { path, size }) => {
+        Ok(Outcome::Completed { path, size, proof }) => {
             if json {
                 println!(
                     "{}",
                     serde_json::json!({"result": "completed", "path": path, "size": size, "seconds": secs,
-                        "bytes_per_sec": size as f64 / secs.max(1e-9), "peak_connections": peak_conns})
+                        "bytes_per_sec": size as f64 / secs.max(1e-9), "peak_connections": peak_conns,
+                        "proof": proof})
                 );
             } else {
                 println!(
@@ -292,6 +303,11 @@ async fn get(args: Args) -> ExitCode {
                     human(size as f64),
                     human(size as f64 / secs.max(1e-9))
                 );
+                if !quiet {
+                    for f in &proof.findings {
+                        eprintln!("  {}", f.text);
+                    }
+                }
             }
             ExitCode::SUCCESS
         }

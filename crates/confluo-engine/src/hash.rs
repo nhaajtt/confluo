@@ -7,7 +7,7 @@ use std::path::Path;
 use md5::Md5;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +15,7 @@ pub enum Algorithm {
     Sha256,
     Sha1,
     Md5,
+    Sha512,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +41,14 @@ impl Checksum {
             (Some("sha256") | None, 64) => Algorithm::Sha256,
             (Some("sha1") | None, 40) => Algorithm::Sha1,
             (Some("md5") | None, 32) => Algorithm::Md5,
+            (Some("sha512") | None, 128) => Algorithm::Sha512,
             _ => return None,
         };
         Some(Self { algorithm, hex: hex.to_ascii_lowercase() })
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
         let _ = write!(s, "{b:02x}");
@@ -80,6 +82,7 @@ enum State {
     Sha256(Sha256),
     Sha1(Sha1),
     Md5(Md5),
+    Sha512(Sha512),
 }
 
 impl Incremental {
@@ -88,6 +91,7 @@ impl Incremental {
             Algorithm::Sha256 => State::Sha256(Sha256::new()),
             Algorithm::Sha1 => State::Sha1(Sha1::new()),
             Algorithm::Md5 => State::Md5(Md5::new()),
+            Algorithm::Sha512 => State::Sha512(Sha512::new()),
         };
         Self { state, fed: 0 }
     }
@@ -97,6 +101,7 @@ impl Incremental {
             State::Sha256(h) => h.update(data),
             State::Sha1(h) => h.update(data),
             State::Md5(h) => h.update(data),
+            State::Sha512(h) => h.update(data),
         }
         self.fed += data.len() as u64;
     }
@@ -126,7 +131,18 @@ impl Incremental {
             State::Sha256(h) => hex(&h.finalize()),
             State::Sha1(h) => hex(&h.finalize()),
             State::Md5(h) => hex(&h.finalize()),
+            State::Sha512(h) => hex(&h.finalize()),
         }
+    }
+}
+
+/// The digest of bytes in memory.
+pub fn bytes_digest(algorithm: Algorithm, data: &[u8]) -> String {
+    match algorithm {
+        Algorithm::Sha256 => hex(&Sha256::digest(data)),
+        Algorithm::Sha1 => hex(&Sha1::digest(data)),
+        Algorithm::Md5 => hex(&Md5::digest(data)),
+        Algorithm::Sha512 => hex(&Sha512::digest(data)),
     }
 }
 
@@ -137,6 +153,7 @@ pub fn file_digest(path: &Path, algorithm: Algorithm, mut progress: impl FnMut(u
         Algorithm::Sha256 => run::<Sha256>(&mut file, &mut progress),
         Algorithm::Sha1 => run::<Sha1>(&mut file, &mut progress),
         Algorithm::Md5 => run::<Md5>(&mut file, &mut progress),
+        Algorithm::Sha512 => run::<Sha512>(&mut file, &mut progress),
     }
 }
 
@@ -170,7 +187,7 @@ mod tests {
         let p = dir.path().join("f");
         let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
         std::fs::write(&p, &data).unwrap();
-        for alg in [Algorithm::Sha256, Algorithm::Sha1, Algorithm::Md5] {
+        for alg in [Algorithm::Sha256, Algorithm::Sha1, Algorithm::Md5, Algorithm::Sha512] {
             let mut h = Incremental::new(alg);
             for to in [0, 1, 1_000_000, 1_000_000, 2_999_999, 3_000_000] {
                 h.advance(&p, to).unwrap();

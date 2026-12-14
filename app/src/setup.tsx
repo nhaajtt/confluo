@@ -186,10 +186,26 @@ export function Setup() {
                 Proxy address
                 <small>For example proxy.example:3128</small>
               </span>
-              <input type="text" placeholder="host:port" value={s().proxy.url} onChange={(e) => void saveSettings({ proxy: { ...s().proxy, url: e.currentTarget.value.trim() } })} />
+              <input class="wide" type="text" aria-label="Proxy address" placeholder="host:port" value={s().proxy.url} onChange={(e) => void saveSettings({ proxy: { ...s().proxy, url: e.currentTarget.value.trim() } })} />
             </label>
             <p>A password typed after the name (name:password@host) is kept sealed for this user, never in plain text.</p>
           </Show>
+        </section>
+
+        <section>
+          <h3>Proof</h3>
+          <Toggle
+            on={s().proof_lookups}
+            label="Look for published hashes and signatures"
+            onChange={(on) => void saveSettings({ proof_lookups: on })}
+          />
+          <p>When on, a finished file is compared with a checksum list beside it on the same site, or with the index of GitHub, Hugging Face, PyPI or npm for links to them. Nothing of your link, login or cookies is sent.</p>
+          <Toggle
+            on={s().post_quantum_only}
+            label="Only post-quantum connections"
+            onChange={(on) => void saveSettings({ post_quantum_only: on })}
+          />
+          <p>When on, a connection whose key exchange is not post-quantum is refused before anything is sent over it. Sites that do not offer one, and links that are not encrypted, will not download.</p>
         </section>
 
         <section>

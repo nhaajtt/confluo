@@ -77,3 +77,24 @@ path = "fuzz_targets/bridge_request.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "checksum_lists"
+path = "fuzz_targets/checksum_lists.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metalink_docs"
+path = "fuzz_targets/metalink_docs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_answers"
+path = "fuzz_targets/store_answers.rs"
+test = false
+doc = false
+bench = false

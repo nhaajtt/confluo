@@ -163,6 +163,7 @@ main { display: flex; flex-direction: column; min-height: 0; padding: 10px 0 0; 
 .set small.code { white-space: normal; overflow-wrap: anywhere; }
 .set input { width: 130px; height: 36px; padding: 0 12px; background: var(--fill); user-select: text; }
 .set input::placeholder { color: var(--soft); }
+.set input.wide { width: min(380px, 52vw); }
 .count { display: flex; background: var(--fill); }
 .count input { width: 46px; padding: 0; text-align: center; background: none; }
 .count button { width: 36px; height: 36px; font-size: 18px; }
@@ -180,3 +181,7 @@ main { display: flex; flex-direction: column; min-height: 0; padding: 10px 0 0; 
 
 :root[data-motion="reduced"] *, :root[data-motion="reduced"] *::after { animation: none !important; transition: none !important; }
 @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+
+.proof { margin: 2px 0 0; padding: 0; list-style: none; color: var(--soft); max-width: 72ch; font-size: .92em; }
+.proof li { padding: 1px 0; user-select: text; text-wrap: pretty; }
+.proof li[data-kind="differs"] { color: var(--accent); }

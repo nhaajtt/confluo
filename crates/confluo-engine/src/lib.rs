@@ -4,6 +4,8 @@ pub mod disk;
 pub mod download;
 pub mod error;
 #[doc(hidden)]
+pub mod fuzz_proof;
+#[doc(hidden)]
 pub mod fuzzing;
 pub mod hash;
 pub mod http;
@@ -13,6 +15,7 @@ pub mod link;
 pub mod manager;
 pub mod name;
 pub mod probe;
+pub mod proof;
 pub mod proxy;
 pub mod ranges;
 pub mod routes;
