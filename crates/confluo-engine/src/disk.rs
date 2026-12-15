@@ -483,6 +483,8 @@ fn free_space_of(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// Read with `tasklist`, so this test runs on Windows only.
+    #[cfg(windows)]
     fn working_set_mib() -> f64 {
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {}", std::process::id()), "/FO", "CSV", "/NH"])
@@ -495,6 +497,7 @@ mod tests {
     }
 
     /// A slow disk and 16 MiB pieces: what waits for the disk is counted in bytes, not in slots.
+    #[cfg(windows)]
     #[tokio::test]
     async fn a_slow_disk_holds_at_most_64_mib_of_big_pieces() {
         let dir = tempfile::tempdir().unwrap();
