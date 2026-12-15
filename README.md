@@ -419,7 +419,7 @@ terminal), sees the name and size, and says yes or no before anything is saved.
   none does.
 - **Words.** The window is in English and Vietnamese (the language of the system chooses).
 
-Measured on one PC with pretend links (127.0.0.x, 5 runs): 64 MiB over a 4 and a 2 MiB/s link reached 80 to 83 % of the sum of the two (the aim was 85 %); with the fast link cut in the middle the file still arrived byte for byte, in 1.07 times what the slow link needs for the rest; with both cut it stopped with an error within 10 s; 2 GiB with no limit on loopback ran at 409 MiB/s. Not tried: two real PCs over a real Wi-Fi and a cable.
+Measured on one PC with pretend links (127.0.0.x, 5 runs): 64 MiB over a 4 and a 2 MiB/s link reached 92 to 96 % of the sum of the two (5 runs, the aim was 85 %); with the fast link cut in the middle the file still arrived byte for byte, in 1.07 times what the slow link needs for the rest; with both cut it stopped with an error within 10 s; 2 GiB with no limit on loopback ran at 637 to 950 MiB/s on a quiet disk and at 100 to 250 MiB/s when the disk was busy (the aim of 1 GiB/s was not reached; the limit is writing the file to the disk and flushing it, which alone ran at 450 to 1,180 MiB/s here). Not tried: two real PCs over a real Wi-Fi and a cable.
 
 ## Is it what it says?
 
