@@ -327,10 +327,11 @@ pub fn fuzz_requests(data: &[u8]) {
     let shared = SHARED
         .get_or_init(|| {
             let path = std::env::temp_dir().join(format!("hand-fuzz-{}.bin", std::process::id()));
-            std::fs::write(&path, vec![7u8; 2 << 20]).expect("fuzz file");
+            std::fs::write(&path, vec![7u8; 3 * 4096 + 5]).expect("fuzz file");
             let file = File::open(&path).expect("fuzz file");
             let meta = file.metadata().expect("fuzz file");
-            let offer = Offer::new("a.bin".into(), meta.len()).expect("offer");
+            // Small pieces: what is tried is how a request is read, not how much a piece weighs.
+            let offer = Offer { name: "a.bin".into(), size: meta.len(), piece: 4096 };
             new_shared(file, &meta, &offer, [4; 16]).expect("shared").0
         })
         .clone();

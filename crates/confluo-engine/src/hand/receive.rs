@@ -561,15 +561,17 @@ pub fn fuzz_lane(data: &[u8]) {
                 .truncate(true)
                 .open(dir.join("p"))
                 .expect("file");
-            f.set_len((1 << 20) + 10).expect("size");
+            f.set_len(FUZZ_PIECE + 10).expect("size");
             f
         };
     }
     RT.with(|rt| {
         rt.block_on(async {
             let file = FILE.with(|f| f.try_clone().expect("clone"));
-            // Two pieces: a whole one and a short one at the end.
-            let offer = Offer::new("a.bin".into(), (1 << 20) + 10).expect("offer");
+            // Two pieces: a whole one and a short one at the end. Small ones: what is tried is how a lane
+            // meets a frame, and the size of the piece does not change that; a megabyte per run would
+            // make the fuzzer slow by hashing and writing.
+            let offer = Offer { name: "a.bin".into(), size: FUZZ_PIECE + 10, piece: FUZZ_PIECE as u32 };
             let count = offer.count();
             let run = Arc::new(Run {
                 code: Code::new([1; 16], vec!["127.0.0.1:9".parse().expect("address")]).expect("code"),
@@ -633,6 +635,9 @@ pub fn fuzz_lane(data: &[u8]) {
         })
     });
 }
+
+/// The piece size of the fuzzer of lanes.
+const FUZZ_PIECE: u64 = 4096;
 
 /// The file being made: `<name>.confluo` and the list beside it.
 struct Part {

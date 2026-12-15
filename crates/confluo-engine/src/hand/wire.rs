@@ -239,13 +239,19 @@ pub fn fuzz_offer(data: &[u8]) {
 
 #[doc(hidden)]
 pub fn fuzz_frames(data: &[u8]) {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("runtime");
-    rt.block_on(async {
-        let mut r = data;
-        let all = [HELLO, WELCOME, OFFER, ACCEPT, DECLINE, WANT, PIECE, HASH, DONE, VERDICT];
-        while let Ok(f) = read_frame(&mut r, &all, MIN_PIECE, None, Some(Duration::from_millis(50))).await {
-            assert!(f.body.len() <= max_len(f.ty, MIN_PIECE).expect("allowed type"));
-        }
+    thread_local! {
+        static RT: tokio::runtime::Runtime =
+            tokio::runtime::Builder::new_current_thread().enable_time().build().expect("runtime");
+    }
+    RT.with(|rt| {
+        rt.block_on(async {
+            let mut r = data;
+            let all = [HELLO, WELCOME, OFFER, ACCEPT, DECLINE, WANT, PIECE, HASH, DONE, VERDICT];
+            while let Ok(f) = read_frame(&mut r, &all, MIN_PIECE, None, Some(Duration::from_millis(50))).await
+            {
+                assert!(f.body.len() <= max_len(f.ty, MIN_PIECE).expect("allowed type"));
+            }
+        })
     });
     // And through what uses a frame: the sender's reading of requests, the receiver's of pieces.
     super::send::fuzz_requests(data);
