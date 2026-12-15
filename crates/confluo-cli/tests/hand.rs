@@ -103,6 +103,47 @@ fn two_processes_hand_over_a_file_byte_exact() {
 }
 
 #[test]
+fn a_receive_without_a_code_asks_for_it_and_takes_it_from_the_keyboard() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = src.path().join("a.bin");
+    write_file(&file, 3 << 20);
+    let mut s = start_sender(&file, &["127.0.0.1"]);
+    let mut r = Command::new(exe())
+        .arg("receive")
+        .arg("-o")
+        .arg(dst.path())
+        .args(["--yes", "--from", "127.0.0.1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The code is typed, not given on the command line: the list of processes never shows it.
+    writeln!(r.stdin.take().unwrap(), "{}", s.code.to_text()).unwrap();
+    let out = r.wait_with_output().unwrap();
+    let asked = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{asked}");
+    assert!(asked.contains("Code: "), "it did not ask for the code: {asked}");
+    assert!(s.child.wait().unwrap().success());
+    assert!(same(&file, &dst.path().join("a.bin")));
+}
+
+#[test]
+fn a_code_typed_wrong_is_refused_with_its_reason() {
+    let mut r = Command::new(exe())
+        .arg("receive")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(r.stdin.take().unwrap(), "not a code").unwrap();
+    let out = r.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not valid"));
+}
+
+#[test]
 fn a_used_code_cannot_be_used_again_and_the_wrong_code_fails() {
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = src.path().join("a.bin");
@@ -128,7 +169,7 @@ fn linked_run(
     rates: [Option<u64>; 2],
     cut_fast_at: Option<f64>,
     cut_both_at: Option<f64>,
-) -> (Option<f64>, bool) {
+) -> (Option<f64>, bool, f64) {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = src.path().join("big.bin");
@@ -163,7 +204,7 @@ fn linked_run(
     };
     let secs = started.elapsed().as_secs_f64();
     let exact = status.success() && same(&file, &dst.path().join("big.bin"));
-    (status.success().then_some(secs), exact)
+    (status.success().then_some(secs), exact, secs)
 }
 
 #[test]
@@ -171,7 +212,7 @@ fn linked_run(
 fn numbers_shares_of_the_sum() {
     let mib = 1024.0 * 1024.0;
     for run in 1..=5 {
-        let (t, exact) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, None);
+        let (t, exact, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, None);
         let t = t.unwrap();
         println!(
             "run {run}: 64 MiB over 4+2 MiB/s in {t:.1} s = {:.2} MiB/s = {:.0} % of the sum, byte exact {exact}",
@@ -179,10 +220,15 @@ fn numbers_shares_of_the_sum() {
             64.0 / t / 6.0 * 100.0
         );
         assert!(exact);
+        assert!(
+            64.0 / t / 6.0 >= 0.85,
+            "run {run}: {:.0} % of the sum, 85 % is the least",
+            64.0 / t / 6.0 * 100.0
+        );
         let _ = mib;
     }
     // Fast link cut at 6 s.
-    let (t, exact) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], Some(6.0), None);
+    let (t, exact, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], Some(6.0), None);
     let t = t.unwrap();
     // Done by the cut at the rate of both links; the rest at the slow link's.
     let rest = (64.0f64 - 6.0 * 6.0 * 0.9).max(0.0) / 2.0;
@@ -191,8 +237,11 @@ fn numbers_shares_of_the_sum() {
         (t - 6.0) / rest
     );
     assert!(exact);
+    assert!((t - 6.0) / rest <= 1.3, "the rest took {:.2} times what the slow link needs", (t - 6.0) / rest);
     // Both cut at 6 s: an error within 10 s.
-    let (t, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, Some(6.0));
+    let (t, _, secs) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, Some(6.0));
+    assert!(t.is_none(), "both links were cut and it still finished");
+    assert!(secs - 6.0 <= 10.0, "the error came {:.1} s after the cut, 10 s is the most", secs - 6.0);
     println!(
         "both cut at 6 s: {}",
         t.map_or("ended with an error".to_string(), |t| format!("finished in {t:.1} s (not cut)"))
