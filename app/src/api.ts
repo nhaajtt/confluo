@@ -41,6 +41,8 @@ export interface Snapshot {
   steals: number;
   flush_ms: number;
   notes: string[];
+  /** Another link that may be the same file is ready; nothing proves it. */
+  other_link: boolean;
   read_by: string | null;
 }
 
@@ -124,8 +126,19 @@ export interface HandNetwork {
   label: string;
   ip: string;
   ticked: boolean;
-  note: string | null;
-  warning: string | null;
+  /** Why it is not ticked, as a word the window has words for. */
+  note: "tunnel" | "virtual" | "public_address" | "public_network" | null;
+  /** Windows calls this network public. */
+  public: boolean;
+}
+
+export interface HandNotice {
+  code: "program" | "hidden" | "unlooked";
+  claim: string;
+  kind: string;
+  ending: string;
+  /** The same in English. */
+  sentence: string;
 }
 
 export interface HandView {
@@ -136,12 +149,15 @@ export interface HandView {
   done: number;
   code: string;
   listening: string[];
+  /** Names of the listening networks that Windows calls public. */
   warnings: string[];
   from: string | null;
   seconds_left: number;
   lanes: { network: string; bytes: number; alive: boolean }[];
   check: string;
+  /** What the name says the file is: picture, document, archive, film, sound, text. */
   claims: string | null;
+  notices: HandNotice[];
   free: number | null;
   message: string;
   /** Why a send ended, as a code the window has words for; empty when `message` says it. */
@@ -153,6 +169,7 @@ export const api = {
   list: () => invoke<Item[]>("list"),
   add: (n: NewDownload) => invoke<number>("add", { new: n }),
   pause: (id: number) => invoke<void>("pause", { id }),
+  otherLink: (id: number) => invoke<void>("other_link", { id }),
   resume: (id: number) => invoke<void>("resume", { id }),
   remove: (id: number, deleteFile: boolean) => invoke<void>("remove", { id, deleteFile }),
   moveTo: (id: number, index: number) => invoke<void>("move_to", { id, index }),

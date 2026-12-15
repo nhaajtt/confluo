@@ -10,6 +10,17 @@ use std::time::{Duration, Instant};
 use confluo_engine::hand::Code;
 use confluo_testsrv::link::Link;
 
+/// A code that names 127.0.0.x is refused in a release build unless this is set (a debug build,
+/// which `cargo test` makes, takes it anyway). The timed runs are release builds on one PC.
+fn loopback_codes() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: done once, before this test starts a process or reads a code; the other tests of
+        // this file only set the same value.
+        unsafe { std::env::set_var("CONFLUO_HAND_LOOPBACK", "1") };
+    });
+}
+
 fn exe() -> &'static str {
     env!("CARGO_BIN_EXE_confluo")
 }
@@ -67,6 +78,7 @@ fn start_sender(file: &Path, on: &[&str]) -> Sender {
 
 /// `timeline`: a file the sender writes the times of its steps to.
 fn start_sender_with(file: &Path, on: &[&str], timeline: Option<&Path>) -> Sender {
+    loopback_codes();
     let mut cmd = Command::new(exe());
     cmd.arg("send").arg(file);
     if let Some(t) = timeline {
@@ -96,6 +108,7 @@ fn start_receiver(code: &Code, dir: &Path, from: &[&str]) -> Child {
 }
 
 fn start_receiver_with(code: &Code, dir: &Path, from: &[&str], timeline: Option<&Path>) -> Child {
+    loopback_codes();
     let mut cmd = Command::new(exe());
     if let Some(t) = timeline {
         cmd.env("CONFLUO_HAND_TIMELINE", t);
@@ -309,6 +322,29 @@ fn numbers_shares_of_the_sum() {
     assert!(misses.is_empty(), "aims not reached: {misses:?}");
 }
 
+/// What this disk writes and flushes alone: the same number of bytes, in pieces of 1 MiB, one file,
+/// `sync_all` at the end. A hand over cannot go faster than the disk it writes to.
+fn disk_alone(dir: &Path, mib: u64) -> f64 {
+    let path = dir.join("disk-alone.bin");
+    let chunk = vec![0x5Au8; 1 << 20];
+    let t = Instant::now();
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        for _ in 0..mib {
+            f.write_all(&chunk).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+    let rate = mib as f64 / t.elapsed().as_secs_f64();
+    std::fs::remove_file(&path).unwrap();
+    rate
+}
+
+/// The aim: a hand over on loopback goes at least 80 % as fast as the disk it writes to can write and
+/// flush the same bytes alone, measured in the same run (the disk of a PC varies from minute to
+/// minute, so a fixed number says more about the disk than about the program). The disk is measured
+/// just before and just after, and the faster of the two is the yardstick; both numbers and the
+/// transfer's are printed before anything is judged.
 #[test]
 #[ignore = "timed: run alone on a quiet PC"]
 fn numbers_unlimited_loopback() {
@@ -316,6 +352,7 @@ fn numbers_unlimited_loopback() {
     let file = src.path().join("huge.bin");
     write_file(&file, 2048 << 20);
     let (tl_s, tl_r) = (src.path().join("sender.timeline"), dst.path().join("receiver.timeline"));
+    let before = disk_alone(dst.path(), 2048);
     let s = start_sender_with(&file, &["127.0.0.1", "127.0.0.2"], Some(&tl_s));
     let started = Instant::now();
     let t0 = epoch_us();
@@ -323,9 +360,16 @@ fn numbers_unlimited_loopback() {
     assert!(r.wait().unwrap().success());
     let secs = started.elapsed().as_secs_f64();
     std::thread::sleep(Duration::from_millis(200));
+    let after = disk_alone(dst.path(), 2048);
     print_timeline("2 GiB on loopback", t0, &tl_r, &tl_s);
-    println!("2 GiB unlimited on loopback: {secs:.2} s = {:.0} MiB/s", 2048.0 / secs);
+    let rate = 2048.0 / secs;
+    let disk = before.max(after);
+    println!(
+        "2 GiB on loopback: {secs:.2} s = {rate:.0} MiB/s; the same disk writes and flushes 2 GiB alone at {before:.0} MiB/s before and {after:.0} MiB/s after: {:.0} % of the faster ({disk:.0} MiB/s)",
+        rate / disk * 100.0
+    );
     assert!(same(&file, &dst.path().join("huge.bin")));
+    assert!(rate >= 0.8 * disk, "{rate:.0} MiB/s is under 80 % of the disk's {disk:.0} MiB/s");
 }
 
 /// Nothing starts a hand over but the person: the browser bridge has no way to the engine at all

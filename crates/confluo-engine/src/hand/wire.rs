@@ -22,6 +22,8 @@ pub const PIECE: u8 = 7;
 pub const HASH: u8 = 8;
 pub const DONE: u8 = 9;
 pub const VERDICT: u8 = 10;
+/// The receiver has put the whole file in its place (sent after a good verdict, nothing in the body).
+pub const PLACED: u8 = 11;
 
 /// A request: what (0 a piece, 1 the hash of a piece) and which piece. 5 bytes.
 pub const WANT_PIECE: u8 = 0;
@@ -51,6 +53,7 @@ pub fn len_range(ty: u8, piece: u32) -> Option<(usize, usize)> {
         HASH => (36, 36),
         DONE => (32, 32),
         VERDICT => (1, 1),
+        PLACED => (0, 0),
         _ => return None,
     })
 }
@@ -246,7 +249,7 @@ pub fn fuzz_frames(data: &[u8]) {
     RT.with(|rt| {
         rt.block_on(async {
             let mut r = data;
-            let all = [HELLO, WELCOME, OFFER, ACCEPT, DECLINE, WANT, PIECE, HASH, DONE, VERDICT];
+            let all = [HELLO, WELCOME, OFFER, ACCEPT, DECLINE, WANT, PIECE, HASH, DONE, VERDICT, PLACED];
             while let Ok(f) = read_frame(&mut r, &all, MIN_PIECE, None, Some(Duration::from_millis(50))).await
             {
                 assert!(f.body.len() <= max_len(f.ty, MIN_PIECE).expect("allowed type"));

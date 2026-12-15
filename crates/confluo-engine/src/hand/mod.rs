@@ -30,6 +30,8 @@ mod timeline;
 pub(crate) mod wire;
 
 #[cfg(test)]
+mod review_silent;
+#[cfg(test)]
 mod tests;
 
 pub use addrs::{Network, networks};

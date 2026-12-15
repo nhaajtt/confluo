@@ -63,6 +63,38 @@ fn pair(code: &Code) -> Pair {
     Pair { via: Via::Default, addr: code.addrs()[0] }
 }
 
+/// "Done" on the sender's side means the file is in its place on the other PC, not that the last
+/// piece was checked: the receiver still moves the file after the verdict.
+#[tokio::test]
+async fn the_sender_says_done_only_when_the_file_is_in_its_place_on_the_other_pc() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = file(src.path(), "placed-late.bin", 2 << 20);
+    let mut o = sender(&path, &["127.0.0.1"]).await;
+    let code = o.code().clone();
+    let to = dst.path().to_path_buf();
+    let receiving = tokio::spawn(async move { take(&code, &to, vec![]).await });
+    let end = o.finished().await;
+    let in_place = dst.path().join("placed-late.bin").exists();
+    assert_eq!(end, EndReason::Done);
+    assert!(in_place, "the sender said done before the file was in its place");
+    assert_eq!(std::fs::read(receiving.await.unwrap().unwrap().path).unwrap(), content(2 << 20));
+}
+
+/// A receiver that checked every piece but could not put the file in its place: the sender does not
+/// call that done.
+#[tokio::test]
+async fn the_sender_does_not_say_done_when_the_file_never_got_its_place() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let path = file(src.path(), "placed-never.bin", 2 << 20);
+    let mut o = sender(&path, &["127.0.0.1"]).await;
+    let code = o.code().clone();
+    let to = dst.path().to_path_buf();
+    let receiving = tokio::spawn(async move { take(&code, &to, vec![]).await });
+    let end = o.finished().await;
+    assert!(receiving.await.unwrap().is_err(), "the receiver says it has the file");
+    assert_eq!(end, EndReason::NotPlaced, "the sender said {end:?}");
+}
+
 #[tokio::test]
 async fn two_networks_end_to_end_byte_exact_and_marked() {
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -146,8 +178,8 @@ async fn after_the_first_receiver_the_secret_alone_opens_nothing() {
     let cfg = crypto::client_config().unwrap();
     let (mut first, token) = dial(&pair(o.code()), o.code(), &cfg, None).await.ok().unwrap();
     assert!(matches!(o.state(), State::Claimed { .. }));
-    // A second receiver with the right code, while the first holds the claim and also after it said yes.
-    assert!(matches!(take(o.code(), dst.path(), vec![]).await, Err(Error::Refused)));
+    // While the first only holds the claim a second one that knows the secret may take it over (that
+    // is `review_silent`); once the first said yes, nobody can.
     wire::read_frame(&mut first, &[wire::OFFER], 0, None, None).await.unwrap();
     wire::write_frame(&mut first, wire::ACCEPT, &[]).await.unwrap();
     assert!(matches!(take(o.code(), dst.path(), vec![]).await, Err(Error::Refused)));
@@ -246,6 +278,8 @@ enum Behave {
     WrongIndex,
     Truncate,
     HugeFrame,
+    /// The first piece asked for is right, every later one has the wrong hash.
+    GoodThenBad,
     /// Closes the connection after the proof, before the offer.
     VanishBeforeOffer,
 }
@@ -295,6 +329,18 @@ async fn fake_sender(
         };
         let idx = u32::from_be_bytes([want.body[1], want.body[2], want.body[3], want.body[4]]);
         let data = vec![7u8; piece as usize];
+        if matches!(b, Behave::GoodThenBad) {
+            let h = *blake3::hash(&data).as_bytes();
+            let _ = wire::write_frame(&mut tls, wire::PIECE, &[&idx.to_be_bytes(), &h, &data]).await;
+            while let Ok(w) =
+                wire::read_frame(&mut tls, &[wire::WANT], piece, Some(5), Some(Duration::from_secs(5))).await
+            {
+                let i = u32::from_be_bytes([w.body[1], w.body[2], w.body[3], w.body[4]]);
+                let _ =
+                    wire::write_frame(&mut tls, wire::PIECE, &[&i.to_be_bytes(), &[0u8; 32], &data]).await;
+            }
+            return;
+        }
         match b {
             Behave::BadHash => {
                 let _ =
@@ -312,7 +358,7 @@ async fn fake_sender(
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &h).await;
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &data[..1000]).await;
             }
-            Behave::VanishBeforeOffer => {}
+            Behave::VanishBeforeOffer | Behave::GoodThenBad => {}
             Behave::HugeFrame => {
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut tls, &[wire::PIECE, 0xff, 0xff, 0xff, 0xff])
                     .await;
@@ -370,6 +416,25 @@ async fn a_sender_that_sends_wrong_pieces_ends_the_transfer_and_no_file_is_left(
         assert_eq!(entries(dst.path()), 0, "a corrupt transfer leaves nothing");
         task.abort();
     }
+}
+
+/// One wrong piece ends the transfer, but the pieces that were checked stay on the disk and are
+/// listed: the next code fetches only the rest. The wrong piece itself is never written.
+#[tokio::test]
+async fn a_wrong_piece_ends_the_transfer_but_keeps_the_pieces_that_were_checked() {
+    let dst = tempfile::tempdir().unwrap();
+    let (code, task) = fake_sender(good_offer("a.bin", 3 << 20), MIN_PIECE, Some(Behave::GoodThenBad)).await;
+    let r = take(&code, dst.path(), vec![]).await;
+    assert!(matches!(r, Err(Error::Corrupt)), "{r:?}");
+    assert!(!dst.path().join("a.bin").exists(), "an unfinished file is never put in its place");
+    let mut names: Vec<String> = std::fs::read_dir(dst.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "the part and its list stay: {names:?}");
+    assert!(names.iter().any(|n| n.ends_with(".confluo-hand")), "{names:?}");
+    task.abort();
 }
 
 #[tokio::test]

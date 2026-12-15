@@ -117,9 +117,9 @@ async fn a_pac_script_decides_per_address() {
     })
     .await
     .unwrap();
-    assert_eq!(via.0.map(|t| (t.host, t.port)), Some(("127.0.0.1".into(), 3128)));
-    assert_eq!(via.1.map(|t| t.port), Some(3128));
-    assert!(via.2.is_none(), "the script says DIRECT for this one");
+    assert_eq!(via.0.target().map(|t| (t.host.clone(), t.port)), Some(("127.0.0.1".into(), 3128)));
+    assert_eq!(via.1.target().map(|t| t.port), Some(3128));
+    assert_eq!(via.2, confluo_engine::proxy::Choice::Direct, "the script says DIRECT for this one");
 }
 
 // ---- A proxy must not switch off the rule that a public site cannot send the
@@ -339,7 +339,7 @@ async fn a_pac_script_is_not_told_the_path_or_the_login() {
     let via = tokio::task::spawn_blocking(move || {
         ["http", "https"].map(|s| {
             let link = format!("{s}://alice:hunter2@files.example.test/a?token=1");
-            resolve(&settings, &url::Url::parse(&link).unwrap()).map(|t| t.port)
+            resolve(&settings, &url::Url::parse(&link).unwrap()).target().map(|t| t.port)
         })
     })
     .await

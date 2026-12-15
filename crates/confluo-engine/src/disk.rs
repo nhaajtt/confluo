@@ -447,8 +447,14 @@ pub fn too_large_for_drive(e: &io::Error, size: u64) -> bool {
                 || (e.raw_os_error() == Some(87) && size >= u64::from(u32::MAX))))
 }
 
-/// Free bytes on the volume holding `path`, when the OS can tell.
+/// Free bytes on the volume holding `path`, when the OS can tell. A folder that is not made yet
+/// is on the volume of the nearest folder above it that exists, which is the one asked.
 pub fn free_space(path: &Path) -> Option<u64> {
+    let nearest = path.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists());
+    free_space_of(nearest.unwrap_or_else(|| Path::new(".")))
+}
+
+fn free_space_of(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

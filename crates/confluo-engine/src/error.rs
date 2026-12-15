@@ -23,6 +23,10 @@ pub enum Error {
     FileChanged,
     #[error("the link expired and could not be refreshed")]
     LinkExpired,
+    /// Not a failure: the download is to start again from the beginning on another link (the
+    /// text is that link). The first link's part is already deleted when this is returned.
+    #[error("starting again from another link")]
+    OtherLink(String),
     #[error("disk: {0}")]
     Disk(io::Error),
     #[error("not enough free space: need {need} bytes, {free} available")]

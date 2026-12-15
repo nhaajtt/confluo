@@ -131,14 +131,14 @@ pub struct Ctl<'a> {
 impl Ctl<'_> {
     fn stop(&self) -> Option<Command> {
         let c = *self.command.borrow();
-        (c != Command::Run).then_some(c)
+        c.halts().then_some(c)
     }
 }
 
 async fn stopped(rx: &mut watch::Receiver<Command>) -> Command {
     loop {
         let c = *rx.borrow_and_update();
-        if c != Command::Run {
+        if c.halts() {
             return c;
         }
         if rx.changed().await.is_err() {

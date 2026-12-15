@@ -177,15 +177,23 @@ pub fn usable_interfaces() -> io::Result<Vec<Interface>> {
     Ok(list_interfaces()?.into_iter().filter(Interface::usable).collect())
 }
 
+fn keepalive() -> TcpKeepalive {
+    TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10))
+}
+
+/// Turns keep-alive on for a connection that was accepted, so that a peer whose PC died without
+/// a goodbye is noticed (about a minute) and the connection ends with an error.
+pub fn keep_alive(stream: &tokio::net::TcpStream) -> io::Result<()> {
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive())
+}
+
 /// Creates an unconnected, non-blocking TCP socket pinned to `bind` (if any).
 pub fn bound_socket(bind: Option<&BindSpec>, remote: &SocketAddr) -> io::Result<Socket> {
     let domain = if remote.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
-    let keepalive =
-        TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(10));
-    socket.set_tcp_keepalive(&keepalive)?;
+    socket.set_tcp_keepalive(&keepalive())?;
     if let Some(bind) = bind {
         if !bind.supports(remote) {
             return Err(io::Error::new(

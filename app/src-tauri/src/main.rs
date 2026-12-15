@@ -72,6 +72,11 @@ fn pause(app: State<'_, App>, id: u64) {
 }
 
 #[tauri::command]
+fn other_link(app: State<'_, App>, id: u64) {
+    app.manager.other_link(id);
+}
+
+#[tauri::command]
 fn resume(app: State<'_, App>, id: u64) {
     app.manager.resume(id);
 }
@@ -328,6 +333,7 @@ fn main() {
             list,
             add,
             pause,
+            other_link,
             resume,
             remove,
             move_to,

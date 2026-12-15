@@ -110,7 +110,7 @@ pub enum ProxyMode {
     Manual,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProxySettings {
     pub mode: ProxyMode,
@@ -121,8 +121,19 @@ pub struct ProxySettings {
     pub sealed_password: Option<String>,
 }
 
+/// The password is sealed, and the sealed text is not written out either.
+impl std::fmt::Debug for ProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySettings")
+            .field("mode", &self.mode)
+            .field("url", &link::redact_text(&self.url))
+            .field("sealed_password", &self.sealed_password.as_ref().map(|_| "(sealed)"))
+            .finish()
+    }
+}
+
 /// What the user (or the browser extension) asks for.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewDownload {
     /// The link, then optional mirrors of the same file.
@@ -135,6 +146,21 @@ pub struct NewDownload {
     pub minisign_key: Option<String>,
     /// Add it paused instead of starting when a slot is free.
     pub paused: bool,
+}
+
+/// The links and headers may hold the person's login: neither is written out in full.
+impl std::fmt::Debug for NewDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let links: Vec<String> = self.urls.iter().map(|u| link::redact_text(u)).collect();
+        f.debug_struct("NewDownload")
+            .field("urls", &links)
+            .field("dir", &self.dir)
+            .field("file_name", &self.file_name)
+            .field("headers", &link::headers_for_debug(&self.headers))
+            .field("checksum", &self.checksum)
+            .field("paused", &self.paused)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -802,6 +828,19 @@ impl Manager {
             }
             Status::Queued => item.rec.status = Status::Paused,
             _ => {}
+        });
+    }
+
+    /// Drops what the first link gave and starts again from the other link (a spare), when the
+    /// download has one. Does nothing otherwise.
+    pub fn other_link(&self, id: u64) {
+        self.inner.change(id, |item| {
+            if item.rec.status == Status::Running
+                && !item.remove_when_stopped
+                && let Some(c) = &item.control
+            {
+                let _ = c.send(Command::OtherLink);
+            }
         });
     }
 

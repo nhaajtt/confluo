@@ -37,8 +37,11 @@ pub(super) enum Sameness {
     /// Both state the same SHA-256 of the whole file.
     Proven,
     /// Same size, ranges work and three small samples agree. Nothing more: a different
-    /// file can agree in three 4 KiB places, so such a link may replace the first when
-    /// that one fails, but is never mixed in with it.
+    /// file can agree in three 4 KiB places. Such a link takes over when the first fails, but
+    /// without a checksum of the whole file it never finishes what the first link began: the
+    /// download starts again from zero on it (or, with much already done, waits for the person
+    /// to say so), so the file is never part one file and part another. With a checksum, it
+    /// goes on from where the first stopped and the check at the end decides.
     Plausible,
     Different,
 }

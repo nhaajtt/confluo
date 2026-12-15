@@ -91,6 +91,11 @@ function More(props: { it: Item }) {
         <Show when={props.it.status === "queued"}>
           <button onClick={() => void api.moveTo(props.it.id, 0)}>Make it next</button>
         </Show>
+        <Show when={running() && snap()?.other_link}>
+          <button title="Throws away what the first link gave and starts the whole file again from the other link" onClick={() => void api.otherLink(props.it.id)}>
+            Start again from the other link
+          </button>
+        </Show>
         <button class="drop" onClick={() => void api.remove(props.it.id, false)}>
           {props.it.status === "completed" ? "Take off the list" : "Cancel download"}
         </button>

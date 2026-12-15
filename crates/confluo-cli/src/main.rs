@@ -33,6 +33,8 @@ OPTIONS (get):
       --system            let the operating system choose the route
       --proxy <url>       send everything through this proxy, e.g. http://user:password@proxy:3128
       --no-proxy          connect directly, whatever the system says (default: use the system's proxy)
+      --restart-on-other-link  when the first link fails and only a look-alike link (a spare) is left, start again from zero on it
+                          at once; without this, a spare takes over by itself only while less than 64 MiB is done
       --no-lookups        do not look for published hashes, signatures or attestations beside the file or in its store's index
       --minisign-key KEY  check a signature file beside the download (file.minisig) with this minisign public key
       --post-quantum-only refuse connections that do not use a post-quantum key exchange
@@ -57,6 +59,7 @@ struct Args {
     proxy: Option<String>,
     no_proxy: bool,
     no_lookups: bool,
+    restart_on_spare: bool,
     post_quantum_only: bool,
     /// Speeds of pretend networks, for testing the scheduler on one machine.
     emulate: Vec<u64>,
@@ -93,6 +96,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         proxy: None,
         no_proxy: false,
         no_lookups: false,
+        restart_on_spare: false,
         post_quantum_only: false,
         emulate: Vec::new(),
         connections: None,
@@ -115,6 +119,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--proxy" => a.proxy = Some(value("--proxy")?),
             "--no-proxy" => a.no_proxy = true,
             "--no-lookups" => a.no_lookups = true,
+            "--restart-on-other-link" => a.restart_on_spare = true,
             "--post-quantum-only" => a.post_quantum_only = true,
             "--emulate-links" => {
                 for part in value("--emulate-links")?.split(',') {
@@ -251,6 +256,7 @@ async fn get(args: Args) -> ExitCode {
         give_up_after: args.give_up,
         limiter: Arc::new(Limiter::new(args.limit)),
         lookups: !args.no_lookups,
+        restart_on_spare: args.restart_on_spare,
         post_quantum_only: args.post_quantum_only,
         ..Config::default()
     };
@@ -282,10 +288,18 @@ async fn get(args: Args) -> ExitCode {
     let (json, quiet) = (args.json, args.quiet);
     let mut last_print = Instant::now();
     let mut peak_conns = 0usize;
+    let mut told_other_link = false;
     let mut on_snapshot = |s: Snapshot| {
         peak_conns = peak_conns.max(s.connections);
         if quiet {
             return;
+        }
+        if s.other_link && !told_other_link {
+            told_other_link = true;
+            eprintln!(
+                "\nAnother link of this file is ready, but nothing proves it is the same file, so it is not mixed in with what is done. \
+                 To start again from it, stop (Ctrl-C) and run the same command again with --restart-on-other-link."
+            );
         }
         if json {
             println!("{}", serde_json::to_string(&s).unwrap_or_default());

@@ -109,6 +109,10 @@ pub struct Asked {
     pub free: Option<u64>,
     /// What the name claims the file is ("a picture"), if it claims anything.
     pub claims: Option<&'static str>,
+    /// The same as a word for a window to put in its own language (`picture`, `document`, ...).
+    pub claim_code: Option<&'static str>,
+    /// What the name alone gives away: a program or shortcut ending behind a harmless one.
+    pub notices: Vec<crate::mismatch::Notice>,
     /// What the check after arrival will do.
     pub check: &'static str,
 }
@@ -125,8 +129,10 @@ pub struct Received {
     pub size: u64,
     /// What was and was not checked, in a sentence.
     pub record: String,
-    /// Set when the file is a program behind the name of a picture, document, archive or film.
-    pub contradiction: Option<String>,
+    /// What to tell the person about the file: a program behind the name of a picture, document,
+    /// archive or film, a name that hides a program ending, and a look that could not be made.
+    /// Empty only when it was looked at and nothing was found.
+    pub notices: Vec<crate::mismatch::Notice>,
     /// The key exchange the connections used.
     pub group: String,
 }
@@ -541,6 +547,8 @@ where
         pieces: offer.count(),
         free,
         claims: crate::mismatch::claim_of(&clean).map(|c| c.words()),
+        claim_code: crate::mismatch::claim_of(&clean).map(|c| c.code()),
+        notices: crate::mismatch::notices_of_name(&clean),
         check: CHECK_WORDS,
     };
     if free.is_some_and(|f| f < offer.size) && !resumable(&opts.dir, &clean, &offer) {
@@ -570,7 +578,11 @@ where
             finish(code, &cfg, &pairs, first_pair, token, &offer, done, part, &opts.dir, &mut cancel).await
         }
         Err(e) => {
-            if matches!(e, Error::Corrupt | Error::Stopped | Error::Declined) {
+            // A piece that arrived wrong was never written. The pieces that were checked and are
+            // on the disk stay (and are listed), so the next code fetches only the rest.
+            let verified =
+                read_list(&list_path(&part.dir, &part.name), &offer).is_some_and(|l| !l.is_empty());
+            if matches!(e, Error::Stopped | Error::Declined) || (matches!(e, Error::Corrupt) && !verified) {
                 part.remove();
             }
             Err(e)
@@ -1209,15 +1221,17 @@ async fn finish(
                     && let Ok(f) =
                         wire::read_frame(&mut s, &[wire::VERDICT], offer.piece, Some(1), Some(STALL)).await
                 {
-                    return Some(f.body[0] == 1);
+                    // The connection stays open: the sender hears from it when the file is in place.
+                    return Some((f.body[0] == 1, s));
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         None
     };
-    let verdict = match unless_stopped(cancel, ask).await {
-        Ok(v) => v,
+    let (verdict, mut to_sender) = match unless_stopped(cancel, ask).await {
+        Ok(Some((v, s))) => (Some(v), Some(s)),
+        Ok(None) => (None, None),
         Err(e) => {
             part.remove();
             return Err(e);
@@ -1236,6 +1250,16 @@ async fn finish(
             return Err(Error::Stalled);
         }
     }
+    // A slow disk or a scanner holding the file, for the test that says "done" waits for the move.
+    #[cfg(test)]
+    if part.name == "placed-late.bin" {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+    }
+    // A disk that refuses to take the file in its place: the sender must not say it is done.
+    #[cfg(test)]
+    if part.name == "placed-never.bin" {
+        return Err(Error::Disk(std::io::Error::other("test: the file cannot be put in its place")));
+    }
     let part_path = part.part_path();
     disk::mark_from_other_pc(&part_path);
     let (from, to_dir, name) = (part_path, dir.to_path_buf(), part.name.clone());
@@ -1246,19 +1270,24 @@ async fn finish(
         disk::mark_from_other_pc(&dest);
     }
     let _ = std::fs::remove_file(list_path(dir, &part.name));
+    // The file is in its place: now the sender may say it is done.
+    if let Some(s) = to_sender.as_mut() {
+        let _ = wire::write_frame(s, wire::PLACED, &[]).await;
+    }
+    drop(to_sender);
     let check = dest.clone();
-    let contradiction = tokio::task::spawn_blocking(move || {
-        let n = check.file_name()?.to_string_lossy().into_owned();
-        crate::mismatch::check(&check, &n).ok().flatten().map(|c| c.sentence(&n))
+    let shown = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let notices = tokio::task::spawn_blocking(move || {
+        let n = check.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::mismatch::notices_of_file(&check, &n)
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or_else(|_| vec![crate::mismatch::unlooked_notice(&shown, "the look did not finish")]);
     Ok(Received {
         path: dest,
         size: offer.size,
         record: RECORD.into(),
-        contradiction,
+        notices,
         group: "X25519MLKEM768".into(),
     })
 }

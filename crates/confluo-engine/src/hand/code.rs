@@ -42,13 +42,32 @@ impl fmt::Debug for Code {
     }
 }
 
+/// Whether a code may name this PC's own loopback address: only in a debug build or a test, or
+/// when `CONFLUO_HAND_LOOPBACK` is set (the timed runs of the release build, on one PC). A sender
+/// never offers loopback, so a code that names it is a code that sends the receiver to a port of
+/// its own PC.
+fn loopback_allowed() -> bool {
+    loopback_rule(cfg!(any(test, debug_assertions)), std::env::var_os("CONFLUO_HAND_LOOPBACK").is_some())
+}
+
+fn loopback_rule(debug_or_test: bool, asked_for: bool) -> bool {
+    debug_or_test || asked_for
+}
+
 fn usable(a: &SocketAddr) -> bool {
+    usable_with(a, loopback_allowed())
+}
+
+/// Only the addresses a sender would offer: its network cards' own, never loopback, link-local,
+/// "this host", broadcast or multicast (the sender lists none of these; see `hand::networks`).
+fn usable_with(a: &SocketAddr, loopback: bool) -> bool {
     let ip = a.ip();
     a.port() != 0
         && !ip.is_unspecified()
         && !ip.is_multicast()
+        && (loopback || !ip.is_loopback())
         && match ip {
-            IpAddr::V4(v) => !v.is_broadcast(),
+            IpAddr::V4(v) => !v.is_broadcast() && !v.is_link_local(),
             // A link-local address needs a zone that the code does not carry.
             IpAddr::V6(v) => (v.segments()[0] & 0xffc0) != 0xfe80,
         }
@@ -184,6 +203,34 @@ mod tests {
     fn sample(n: usize) -> Code {
         let addrs = (0..n).map(|i| format!("192.168.{i}.7:4{i}000").parse().unwrap()).collect();
         Code::new([7; 16], addrs).unwrap()
+    }
+
+    #[test]
+    fn a_release_build_takes_loopback_only_when_asked() {
+        assert!(!loopback_rule(false, false), "a release build took a code that names its own PC");
+        assert!(loopback_rule(false, true));
+        assert!(loopback_rule(true, false));
+    }
+
+    #[test]
+    fn a_code_names_only_addresses_a_sender_would_offer() {
+        let ok = |s: &str, loopback| usable_with(&s.parse().unwrap(), loopback);
+        assert!(ok("192.168.1.7:4000", false));
+        assert!(ok("10.0.0.2:4000", false));
+        assert!(ok("[2001:db8::1]:4000", false));
+        // Loopback only where tests and debug builds need it, never in what a person receives.
+        assert!(!ok("127.0.0.1:4000", false));
+        assert!(!ok("[::1]:4000", false));
+        assert!(ok("127.0.0.1:4000", true));
+        // Link-local, this host and broadcast are never offered.
+        for bad in
+            ["169.254.3.4:4000", "0.0.0.0:4000", "255.255.255.255:4000", "[fe80::1]:4000", "224.0.0.1:4000"]
+        {
+            assert!(!ok(bad, true), "{bad}");
+        }
+        // A text that names loopback is refused as a code when loopback is not allowed.
+        let c = Code::new([1; 16], vec!["192.168.1.7:4000".parse().unwrap()]).unwrap();
+        assert!(Code::parse(&c.to_text()).is_ok());
     }
 
     #[test]

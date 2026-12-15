@@ -48,6 +48,9 @@ const UNKNOWN_END: u64 = u64::MAX / 4;
 const SAMPLE_LEN: u64 = 4096;
 /// Failed requests in a row after which a link counts as down and a spare may take over.
 const SPARE_AFTER_FAILURES: u32 = 3;
+/// A spare with nothing to judge the whole file by takes over without asking only while less than
+/// this is done: starting again costs little. With more, the person decides.
+const SPARE_RESTART_BELOW: u64 = 64 << 20;
 const ETAG_UNKNOWN: u8 = 0;
 const ETAG_TRUSTED: u8 = 1;
 const ETAG_IGNORED: u8 = 2;
@@ -254,6 +257,16 @@ fn pick_source(sources: &[Source]) -> usize {
         .or_else(|| best(&|s| working(s)))
         .or_else(|| best(&alive))
         .unwrap_or(0)
+}
+
+/// The first link (or a mirror proven to be the same file), when only a spare would be picked.
+fn pick_first_link(sources: &[Source]) -> usize {
+    sources
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.reserve)
+        .min_by_key(|(_, s)| (s.dead.load(Ordering::Acquire), s.active.load(Ordering::Acquire)))
+        .map_or(0, |(i, _)| i)
 }
 
 fn strong(v: Option<&str>) -> Option<&str> {
@@ -536,12 +549,42 @@ async fn changed<T>(rx: &mut watch::Receiver<T>, closed: &mut bool) {
 pub async fn download(
     spec: Spec,
     cfg: Config,
-    mut routes_rx: watch::Receiver<Vec<Route>>,
+    routes_rx: watch::Receiver<Vec<Route>>,
     mut command: watch::Receiver<Command>,
     on_snapshot: &mut (dyn FnMut(Snapshot) + Send),
 ) -> Result<Outcome> {
-    // The PC stays awake while this runs, and is let go when it ends, however it ends.
-    let _awake = crate::awake::keep();
+    let mut spec = spec;
+    let mut said: Vec<String> = Vec::new();
+    loop {
+        let again =
+            download_once(spec.clone(), cfg.clone(), routes_rx.clone(), command.clone(), on_snapshot, &said)
+                .await;
+        match again {
+            // The first link's bytes are gone; the spare is now the only link, and so the first.
+            Err(Error::OtherLink(link)) => {
+                let Ok(link) = Url::parse(&link) else { return Err(Error::InvalidUrl(link)) };
+                said.push(format!(
+                    "started again from the beginning on {}: nothing proved it is the same file as the first link, so nothing of the first link was kept",
+                    link.host_str().unwrap_or("the other link")
+                ));
+                spec.urls = vec![link];
+                command.borrow_and_update();
+            }
+            other => return other,
+        }
+    }
+}
+
+/// One run of [`download`] against the links in `spec`. Ends with `Error::OtherLink` when the
+/// download is to start again on a spare; `said` are notes of earlier runs.
+async fn download_once(
+    spec: Spec,
+    cfg: Config,
+    mut routes_rx: watch::Receiver<Vec<Route>>,
+    mut command: watch::Receiver<Command>,
+    on_snapshot: &mut (dyn FnMut(Snapshot) + Send),
+    said: &[String],
+) -> Result<Outcome> {
     let primary_url = spec.urls.first().cloned().ok_or_else(|| Error::InvalidUrl("no url".into()))?;
     let travel = Arc::new(crate::proof::travel::Travel::default());
     let opts = RequestOptions {
@@ -577,6 +620,7 @@ pub async fn download(
         steals: 0,
         flush_ms: 0,
         notes: notes.to_vec(),
+        other_link: false,
         read_by: None,
         placed: None,
     };
@@ -591,7 +635,7 @@ pub async fn download(
         match *command.borrow() {
             Command::Pause => return Ok(Outcome::Paused),
             Command::Cancel => return Ok(Outcome::Cancelled),
-            Command::Run => {}
+            Command::Run | Command::OtherLink => {}
         }
         let routes = routes_rx.borrow_and_update().clone();
         if routes.is_empty() {
@@ -660,6 +704,7 @@ pub async fn download(
         }
     };
     notes.clear();
+    notes.extend(said.iter().cloned());
     // Lookups for published hashes run beside the download and never hold it up.
     let key =
         crate::proof::signed::resolve_key(spec.minisign_key.as_deref(), &cfg.minisign_pins, &primary_url);
@@ -713,9 +758,16 @@ pub async fn download(
             match checked {
                 Ok((Sameness::Proven, p)) => sources.push(Source::new(url.clone(), &p, false)),
                 Ok((Sameness::Plausible, p)) => {
-                    notes.push(format!(
-                        "{host} is kept as a spare: nothing proves it serves the same file, so it is used only if the first link fails"
-                    ));
+                    let judged = spec.checksum.is_some() || primary.sha256.is_some();
+                    notes.push(if judged {
+                        format!(
+                            "{host} is kept as a spare: nothing proves it serves the same file, so it is used only if the first link fails, and the checksum at the end decides"
+                        )
+                    } else {
+                        format!(
+                            "{host} is kept as a spare: nothing proves it serves the same file, so it is used only if the first link fails, and then the file starts again from the beginning"
+                        )
+                    });
                     sources.push(Source::new(url.clone(), &p, true));
                 }
                 Ok((Sameness::Different, _)) => {
@@ -840,6 +892,12 @@ pub async fn download(
     let mut refreshes: Vec<Instant> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut routes_dirty = true;
+    // The PC stays awake while bytes move, and for `awake_for` after the last one; a download
+    // that only retries holds nothing. Let go when this ends, however it ends.
+    let mut awake: Option<crate::awake::Awake> = None;
+    let mut moved_at: Option<Instant> = None;
+    // A spare is ready and the person is the one to say whether to start again from it.
+    let mut other_link = false;
 
     // The routes as they were at the last tick, so the snapshots after it still show them.
     let mut last_routes: Vec<RouteSnapshot> = Vec::new();
@@ -992,7 +1050,11 @@ pub async fn download(
             }
             () = changed(&mut command, &mut cmd_closed) => {
                 let c = *command.borrow();
-                if c != Command::Run {
+                if c == Command::OtherLink {
+                    if let Some(spare) = ctx.sources.iter().find(|s| s.reserve && !s.dead.load(Ordering::Acquire)) {
+                        break 'run Err(Error::OtherLink(spare.requested.to_string()));
+                    }
+                } else if c.halts() {
                     break 'run Ok(c);
                 }
                 continue;
@@ -1024,6 +1086,12 @@ pub async fn download(
         let done_bytes = writer.done_bytes();
         if done_bytes > last_done {
             last_progress = now;
+            moved_at = Some(now);
+            if awake.is_none() {
+                awake = Some(crate::awake::keep());
+            }
+        } else if moved_at.is_some_and(|at| now.duration_since(at) > cfg.awake_for) {
+            awake = None;
         }
         total_meter.add(done_bytes.saturating_sub(last_done), now);
         last_done = done_bytes;
@@ -1134,7 +1202,27 @@ pub async fn download(
                 && budget > 0
                 && gateway.as_ref().is_none_or(|g| per_gateway.get(g).copied().unwrap_or(0) < cfg.conns_max)
             {
-                let source = pick_source(&ctx.sources);
+                let mut source = pick_source(&ctx.sources);
+                if ctx.sources[source].reserve {
+                    // Only a spare is left to work with. What the bytes of the first link and of a
+                    // look-alike add up to is not known unless something names the whole file.
+                    if expected.is_some() {
+                        let note = "finished from another link: the checksum at the end decides".to_string();
+                        if !notes.contains(&note) {
+                            notes.push(note);
+                        }
+                    } else if cfg.restart_on_spare || writer.done_bytes() < SPARE_RESTART_BELOW {
+                        break 'run Err(Error::OtherLink(ctx.sources[source].requested.to_string()));
+                    } else {
+                        // Much is done: keep trying the first link, and say that the other is ready.
+                        other_link = true;
+                        let note = "another link of this file is ready, but nothing proves it is the same file; it is not mixed in. You can start again from it".to_string();
+                        if !notes.contains(&note) {
+                            notes.push(note);
+                        }
+                        source = pick_first_link(&ctx.sources);
+                    }
+                }
                 let guard = ActiveGuard::new(ctx.clone(), run.shared.clone(), source);
                 let handle = workers.spawn(worker(guard, None));
                 tasks.insert(handle.id(), (id.clone(), handle));
@@ -1292,6 +1380,7 @@ pub async fn download(
             steals,
             flush_ms,
             notes: notes.clone(),
+            other_link,
             read_by: ctx.read_by.lock().unwrap().clone(),
             placed: None,
         });
@@ -1300,6 +1389,10 @@ pub async fn download(
     // ---- Wind down: stop every connection before touching the file. ----
     workers.shutdown().await;
     drop(tasks);
+    if matches!(stop, Ok(Command::Run)) {
+        // Checking a whole file can take a while: the PC stays up for it.
+        awake.get_or_insert_with(crate::awake::keep);
+    }
     let _ = journal_gap;
 
     let finish = |snapshot_phase: Phase,
@@ -1527,14 +1620,16 @@ pub async fn download(
             .await;
             let mut proof = proof;
             crate::proof::signed::merge(&mut proof, signed);
-            if let Some(said) = contradiction_of(&dest).await {
+            for notice in notices_of(&dest).await.into_iter().rev() {
                 use crate::proof::Kind;
                 let at = proof
                     .findings
                     .iter()
                     .position(|f| f.kind == Kind::Travelled)
                     .unwrap_or(proof.findings.len());
-                proof.findings.insert(at, crate::proof::Finding::new(Kind::Mismatch, said));
+                // A look that could not be made is not "clean": it is a check that did not run.
+                let kind = if notice.code == "unlooked" { Kind::NotChecked } else { Kind::Mismatch };
+                proof.findings.insert(at, crate::proof::Finding::new(kind, notice.sentence));
             }
             Ok(Outcome::Completed { path: dest, size: total, proof })
         }
@@ -1547,7 +1642,17 @@ pub async fn download(
             let _ = std::fs::remove_file(&paths.part);
             Ok(Outcome::Cancelled)
         }
-        Ok(Command::Pause) | Err(_) => {
+        Err(Error::OtherLink(link)) => {
+            if let Some(l) = &lookup {
+                l.abort();
+            }
+            // What the first link gave is dropped: it is never joined with the spare's bytes.
+            writer.close().await;
+            journal::remove(&paths.journal);
+            let _ = std::fs::remove_file(&paths.part);
+            Err(Error::OtherLink(link))
+        }
+        Ok(Command::Pause | Command::OtherLink) | Err(_) => {
             if let Some(l) = &lookup {
                 l.abort();
             }
@@ -1704,17 +1809,15 @@ async fn store_disagrees(
     }
 }
 
-/// Whether the finished file is a program behind the name of a picture, document, archive or film.
-/// Looked at only for such names, on a blocking thread, and never a reason to fail a download.
-async fn contradiction_of(dest: &Path) -> Option<String> {
+/// What to say about the finished file: a program behind the name of a picture, document,
+/// archive or film, a name that hides a program ending, a look that could not be made. Looked at
+/// only for names that claim something, on a blocking thread, and never a reason to fail a download.
+async fn notices_of(dest: &Path) -> Vec<crate::mismatch::Notice> {
     let path = dest.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let name = path.file_name()?.to_string_lossy().into_owned();
-        crate::mismatch::check(&path, &name).ok().flatten().map(|c| c.sentence(&name))
-    })
-    .await
-    .ok()
-    .flatten()
+    let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    tokio::task::spawn_blocking(move || crate::mismatch::notices_of_file(&path, &shown))
+        .await
+        .unwrap_or_default()
 }
 
 /// Who made the finished file: what Windows says about its signature, what a Sigstore

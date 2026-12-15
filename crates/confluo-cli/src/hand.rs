@@ -173,6 +173,9 @@ pub fn receive(args: Vec<String>) -> ExitCode {
             if let Some(c) = asked.claims {
                 println!("The name says it is {c}.");
             }
+            for n in &asked.notices {
+                println!("Warning: {}", n.sentence);
+            }
             println!("{}", asked.check);
             if yes {
                 return Decision::Accept;
@@ -190,8 +193,8 @@ pub fn receive(args: Vec<String>) -> ExitCode {
             Ok(got) => {
                 println!("Saved: {}", got.path.display());
                 println!("{}", got.record);
-                if let Some(c) = got.contradiction {
-                    println!("Warning: {c}");
+                for n in &got.notices {
+                    println!("Warning: {}", n.sentence);
                 }
                 ExitCode::SUCCESS
             }
@@ -209,6 +212,9 @@ fn ended_words(r: EndReason) -> &'static str {
         EndReason::Stalled => "The other PC stopped answering, so the offer ended.",
         EndReason::FileChanged => "The file changed on this PC while it was sent, so the offer ended.",
         EndReason::NotWhole => "The other PC says what it got is not the whole file, so the offer ended.",
+        EndReason::NotPlaced => {
+            "The other PC has the whole file but did not say it put it in its place: look in its folder."
+        }
     }
 }
 

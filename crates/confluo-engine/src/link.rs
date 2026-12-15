@@ -104,6 +104,13 @@ pub fn redact(url: &Url) -> String {
     out.to_string()
 }
 
+/// The headers of a request for a log line or a panic message: the names, never the values
+/// (Cookie and Authorization carry the person's login).
+pub fn headers_for_debug(headers: &[(String, String)]) -> String {
+    let names: Vec<&str> = headers.iter().map(|(k, _)| k.as_str()).collect();
+    format!("{names:?} (values hidden)")
+}
+
 /// [`redact`] for text that may not even parse as a link: what cannot be read is not shown.
 pub fn redact_text(link: &str) -> String {
     Url::parse(link.trim()).map_or_else(|_| "(unreadable link)".to_string(), |u| redact(&u))

@@ -21,20 +21,34 @@ static CHANGED: Condvar = Condvar::new();
 #[must_use = "the PC may sleep again as soon as this is dropped"]
 pub struct Awake(());
 
+/// The state, also after a thread panicked with the lock held: the numbers in it are kept right
+/// at every step, so a poisoned lock says nothing about them.
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Asks for the PC to stay awake until the returned guard (and every other one) is dropped.
+/// When the thread that keeps the request cannot be started, the job still runs and the PC sleeps
+/// as it is set to: nothing here may take a download down.
 pub fn keep() -> Awake {
-    let mut s = STATE.lock().unwrap();
+    keep_with(|work| std::thread::Builder::new().name("confluo-awake".into()).spawn(work).map(|_| ()))
+}
+
+fn keep_with(spawn: impl FnOnce(fn()) -> std::io::Result<()>) -> Awake {
+    let mut s = state();
     s.holders += 1;
     if !s.keeping {
         s.keeping = true;
-        std::thread::Builder::new().name("confluo-awake".into()).spawn(hold).expect("spawn awake thread");
+        if spawn(hold).is_err() {
+            s.keeping = false;
+        }
     }
     Awake(())
 }
 
 impl Drop for Awake {
     fn drop(&mut self) {
-        let mut s = STATE.lock().unwrap();
+        let mut s = state();
         s.holders -= 1;
         CHANGED.notify_all();
     }
@@ -42,14 +56,14 @@ impl Drop for Awake {
 
 /// How many jobs hold the PC awake now.
 pub fn holders() -> usize {
-    STATE.lock().unwrap().holders
+    state().holders
 }
 
 fn hold() {
     let asked = ask(true);
-    let mut s = STATE.lock().unwrap();
+    let mut s = state();
     while s.holders > 0 {
-        s = CHANGED.wait(s).unwrap();
+        s = CHANGED.wait(s).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     if asked {
         ask(false);
@@ -75,8 +89,12 @@ fn ask(_on: bool) -> bool {
 mod tests {
     use super::*;
 
+    /// The tests here count holders, so they take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_pc_is_held_while_jobs_run_and_given_back_when_none_does() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = keep();
         let b = keep();
         assert_eq!(holders(), 2);
@@ -86,13 +104,35 @@ mod tests {
         assert_eq!(holders(), 0);
         // The thread that keeps the request ends and a later job starts a new one.
         let t = std::time::Instant::now();
-        while STATE.lock().unwrap().keeping {
+        while state().keeping {
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "the request is never given back");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let c = keep();
         assert_eq!(holders(), 1);
         drop(c);
+    }
+
+    /// The thread cannot be started: no panic, no poisoned lock, and the count stays right.
+    #[test]
+    fn a_thread_that_cannot_start_takes_nothing_down() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = holders();
+        // Wait for any request from another test to be given back first, so `keeping` is false.
+        let t = std::time::Instant::now();
+        while state().keeping && t.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let guard = std::panic::catch_unwind(|| keep_with(|_| Err(std::io::Error::other("no thread"))));
+        let a = guard.expect("keep panicked when the thread could not be started");
+        assert_eq!(holders(), before + 1);
+        assert!(!STATE.is_poisoned(), "the lock was left poisoned");
+        drop(a);
+        assert_eq!(holders(), before);
+        // Later calls work as before.
+        let b = keep();
+        assert_eq!(holders(), before + 1);
+        drop(b);
     }
 
     #[cfg(windows)]

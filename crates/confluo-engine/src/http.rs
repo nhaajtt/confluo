@@ -31,7 +31,7 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Per-request settings shared by every connection of a download.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RequestOptions {
     pub user_agent: String,
     /// Extra headers (Referer, Cookie, Authorization, ...).
@@ -59,6 +59,20 @@ pub struct RequestOptions {
     pub resolver: Option<Arc<crate::dns::Resolver>>,
     /// Use the Encrypted ClientHello keys of a server's HTTPS record, when the resolver finds them.
     pub ech: bool,
+}
+
+/// The headers and the link may hold the person's login: neither is written out in full.
+impl std::fmt::Debug for RequestOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestOptions")
+            .field("user_agent", &self.user_agent)
+            .field("headers", &crate::link::headers_for_debug(&self.headers))
+            .field("secrets_for", &self.secrets_for.as_ref().map(crate::link::redact))
+            .field("proxy", &self.proxy)
+            .field("confine", &self.confine)
+            .field("post_quantum_only", &self.post_quantum_only)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for RequestOptions {

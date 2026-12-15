@@ -70,6 +70,8 @@ pub enum EndReason {
     FileChanged,
     /// The receiver's hash over the whole did not match what this PC read.
     NotWhole,
+    /// The receiver agreed that it has the whole file, but did not say it put the file in its place.
+    NotPlaced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +114,9 @@ struct Shared {
     stamp: (u64, Option<std::time::SystemTime>),
     inner: Mutex<Inner>,
     end: Notify,
+    /// Told when a newly proven first connection took the claim of one that had not been
+    /// accepted, so that the old one stops waiting for the person's answer.
+    taken_over: Notify,
     state: watch::Sender<State>,
     budget: Arc<Semaphore>,
     admission: Admission,
@@ -269,6 +274,7 @@ fn new_shared(
         }),
         offer: offer.clone(),
         end: Notify::new(),
+        taken_over: Notify::new(),
         state: tx,
         budget: Arc::new(Semaphore::new(MAX_INFLIGHT / BUDGET_UNIT)),
         admission: Admission::default(),
@@ -417,6 +423,7 @@ async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
+                let _ = confluo_net::keep_alive(&stream);
                 let Some(slot) = shared.enter(peer.ip()) else { continue };
                 let shared = shared.clone();
                 conns.spawn(handle(shared, stream, slot));
@@ -668,11 +675,17 @@ async fn meet(shared: &Arc<Shared>, mut stream: TcpStream, id: u64, slot: &Slot)
             }
             let fresh = crypto::random::<32>().ok()?;
             let mut g = shared.inner.lock().unwrap();
-            if g.claim.is_some() {
+            // The secret was proven just now. A claim that the person has not accepted yet may
+            // belong to a receiver whose PC went away without a goodbye: the one that proves the
+            // secret now takes it over. After the yes nothing changes.
+            if g.claim.as_ref().is_some_and(|c| c.accepted) {
                 return None;
             }
-            g.claim = Some(Claim { token: fresh, first: id, accepted: false });
+            let replaced = g.claim.replace(Claim { token: fresh, first: id, accepted: false }).is_some();
             drop(g);
+            if replaced {
+                shared.taken_over.notify_waiters();
+            }
             shared.state.send_replace(State::Claimed { from: peer });
             (zero, fresh)
         }
@@ -710,6 +723,9 @@ async fn meet(shared: &Arc<Shared>, mut stream: TcpStream, id: u64, slot: &Slot)
     Some(Met { stream: tls, kind, id, _live: live })
 }
 
+/// How long the receiver has to put the whole file in its place after the verdict.
+const PLACED_TIME: Duration = Duration::from_secs(30);
+
 fn release_claim(shared: &Shared, id: u64) {
     let mut g = shared.inner.lock().unwrap();
     if g.claim.as_ref().is_some_and(|c| c.first == id && !c.accepted) {
@@ -731,17 +747,23 @@ async fn serve(shared: &Arc<Shared>, met: Met) {
 /// The first receiver gets the offer and says yes or no. The person may take as long as the code lives.
 async fn first_exchange<S: AsyncRead + AsyncWrite + Unpin>(shared: &Arc<Shared>, s: &mut S, id: u64) -> bool {
     let sent = wire::write_frame(s, wire::OFFER, &[&shared.offer.encode()]).await;
+    let mut taken = std::pin::pin!(shared.taken_over.notified());
+    taken.as_mut().enable();
     let answer = match sent {
-        Ok(()) => {
-            wire::read_frame(s, &[wire::ACCEPT, wire::DECLINE], shared.offer.piece, None, None).await.ok()
-        }
+        Ok(()) => tokio::select! {
+            r = wire::read_frame(s, &[wire::ACCEPT, wire::DECLINE], shared.offer.piece, None, None) => r.ok(),
+            // Another receiver proved the secret and took the claim: this one is not waited for.
+            () = &mut taken => return false,
+        },
         Err(_) => None,
     };
     match answer {
         Some(f) if f.ty == wire::ACCEPT => {
             let mut g = shared.inner.lock().unwrap();
-            if let Some(c) = g.claim.as_mut() {
-                c.accepted = true;
+            match g.claim.as_mut() {
+                Some(c) if c.first == id => c.accepted = true,
+                // The claim went to another receiver while the answer was on its way.
+                _ => return false,
             }
             g.last_progress = Instant::now();
             drop(g);
@@ -749,7 +771,10 @@ async fn first_exchange<S: AsyncRead + AsyncWrite + Unpin>(shared: &Arc<Shared>,
             true
         }
         Some(_) => {
-            shared.end(EndReason::Declined);
+            // A receiver that lost the claim has no say any more.
+            if shared.inner.lock().unwrap().claim.as_ref().is_some_and(|c| c.first == id) {
+                shared.end(EndReason::Declined);
+            }
             false
         }
         None => {
@@ -767,7 +792,14 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(shared: &Arc<Shared>, s: &m
             let verdict = finish(shared, &f.body).await;
             super::timeline::mark("check done");
             let _ = wire::write_frame(s, wire::VERDICT, &[&[u8::from(verdict.is_none())]]).await;
-            shared.end(verdict.unwrap_or(EndReason::Done));
+            if let Some(reason) = verdict {
+                shared.end(reason);
+                return;
+            }
+            // Done is said when the other PC has put the file in its place, not before: until then
+            // a full disk or a scanner there could still keep it from being a file.
+            let placed = wire::read_frame(s, &[wire::PLACED], offer.piece, Some(0), Some(PLACED_TIME)).await;
+            shared.end(if placed.is_ok() { EndReason::Done } else { EndReason::NotPlaced });
             return;
         }
         // A request is five bytes; the table of frames says so, and nothing here indexes a body.

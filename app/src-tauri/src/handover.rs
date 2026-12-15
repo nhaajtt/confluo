@@ -34,7 +34,8 @@ pub struct HandView {
     /// The code to give the other person (sending).
     code: String,
     listening: Vec<String>,
-    /// What the system says of a listening network that may keep the other PC out.
+    /// The names of the listening networks that Windows calls public (its firewall may keep the
+    /// other PC out); the window says it in its own language.
     warnings: Vec<String>,
     /// The address that took the file (sending).
     from: Option<String>,
@@ -42,7 +43,11 @@ pub struct HandView {
     lanes: Vec<LaneView>,
     /// The offer to answer (receiving).
     check: String,
+    /// What the name says the file is, as a word the window has words for (`picture`, `document`, ...).
     claims: Option<String>,
+    /// What to tell the person about the file or its name (a hidden program ending, a program
+    /// behind the name, a look that could not be made); the window puts it in its own language.
+    notices: Vec<confluo_engine::mismatch::Notice>,
     free: Option<u64>,
     /// How it ended, in words fit for the person.
     message: String,
@@ -56,8 +61,11 @@ pub struct NetView {
     label: String,
     ip: String,
     ticked: bool,
+    /// Why it is not ticked, as a word the window has words for (`tunnel`, `virtual`,
+    /// `public_address`, `public_network`).
     note: Option<&'static str>,
-    warning: Option<String>,
+    /// Windows calls this network public.
+    public: bool,
 }
 
 #[derive(Default)]
@@ -83,11 +91,11 @@ pub fn networks() -> Vec<NetView> {
     hand::networks()
         .into_iter()
         .map(|n| NetView {
-            warning: n.public_warning(),
+            public: n.public_warning().is_some(),
             label: n.label,
             ip: n.ip.to_string(),
             ticked: n.ticked,
-            note: n.note,
+            note: n.reason,
         })
         .collect()
 }
@@ -179,7 +187,13 @@ pub fn send(app: AppHandle, hand: Arc<Hand>, path: String, on: Vec<String>) -> R
         let warnings: Vec<String> = offering
             .listening()
             .iter()
-            .filter_map(|a| known.iter().find(|n| n.ip == a.ip()).and_then(hand::Network::public_warning))
+            .filter_map(|a| {
+                known
+                    .iter()
+                    .find(|n| n.ip == a.ip())
+                    .filter(|n| n.public_warning().is_some())
+                    .map(|n| n.label.clone())
+            })
             .collect();
         let (name, size) = (offering.offer().name.clone(), offering.offer().size);
         let (code, listening) =
@@ -243,6 +257,7 @@ fn ended(r: EndReason) -> (&'static str, &'static str) {
         EndReason::Stalled => ("failed", "endStalled"),
         EndReason::FileChanged => ("failed", "endChanged"),
         EndReason::NotWhole => ("failed", "endNotWhole"),
+        EndReason::NotPlaced => ("failed", "endNotPlaced"),
     }
 }
 
@@ -296,7 +311,8 @@ pub fn receive(
                 v.name = asked.name;
                 v.size = asked.size;
                 v.free = asked.free;
-                v.claims = asked.claims.map(str::to_string);
+                v.claims = asked.claim_code.map(str::to_string);
+                v.notices = asked.notices;
                 v.check = asked.check.into();
             });
             let d = rx.await.unwrap_or(Decision::Decline);
@@ -317,7 +333,9 @@ pub fn receive(
                     v.done = got.size;
                     v.size = got.size;
                     v.saved = true;
-                    v.message = got.contradiction.clone().unwrap_or_else(|| got.record.clone());
+                    v.reason = "recordHand";
+                    v.message = got.record.clone();
+                    v.notices = got.notices.clone();
                 });
             }
             Err(e) => show(&app, &hand, |v| {

@@ -3,7 +3,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { say } from "./actions";
-import { api, type HandNetwork, onHand, type HandView } from "./api";
+import { api, type HandNetwork, type HandNotice, onHand, type HandView } from "./api";
 import { bytes } from "./format";
 import { type Key, t } from "./handtext";
 
@@ -34,6 +34,20 @@ function why(v: HandView): string {
   return detail ? `${t(v.reason as Key)} ${detail}` : t(v.reason as Key);
 }
 
+/// What to tell the person about a file or its name, in the language of the window.
+function Notices(props: { list: HandNotice[]; name: string }) {
+  const say = (n: HandNotice): string => {
+    if (n.code === "hidden") {
+      return t("noticeHidden", { name: props.name, claim: t(`claim_${n.claim}` as Key), ending: n.ending, kind: t(`hide_${n.kind}` as Key) });
+    }
+    if (n.code === "program") {
+      return t("noticeProgram", { name: props.name, claim: t(`claim_${n.claim}` as Key), kind: t(`is_${n.kind}` as Key) });
+    }
+    return t("noticeUnlooked", { name: props.name });
+  };
+  return <For each={props.list}>{(n) => <p class="warn">{say(n)}</p>}</For>;
+}
+
 function left(secs: number): string {
   return secs >= 60 ? t("minutes", { n: Math.floor(secs / 60), s: secs % 60 }) : t("seconds", { s: secs });
 }
@@ -48,13 +62,13 @@ function Networks(props: { nets: HandNetwork[]; ticked: Set<string>; onToggle: (
               <span>
                 {n.label}, {n.ip}
                 <Show when={n.note}>
-                  <small>{n.note}</small>
+                  <small>{t(`net_${n.note!}` as Key)}</small>
                 </Show>
               </span>
               <i aria-hidden="true" />
             </button>
-            <Show when={n.warning && props.ticked.has(n.ip)}>
-              <p class="warn">{n.warning}</p>
+            <Show when={n.public && props.ticked.has(n.ip)}>
+              <p class="warn">{t("publicWarn", { label: n.label })}</p>
             </Show>
           </>
         )}
@@ -215,7 +229,7 @@ export function HandOver() {
               </div>
               <p>{t("once")}</p>
               <p>{t("timeLeft", { t: left(v()!.seconds_left) })}</p>
-              <For each={v()!.warnings}>{(w) => <p class="warn">{w}</p>}</For>
+              <For each={v()!.warnings}>{(w) => <p class="warn">{t("publicWarn", { label: w })}</p>}</For>
               <p>{t("waiting")}</p>
             </Show>
             <Show when={v()!.phase === "running"}>
@@ -228,6 +242,7 @@ export function HandOver() {
               <p classList={{ warn: v()!.phase === "failed" }}>
                 {v()!.phase === "done" ? t("finished") : t("failed")}. {why(v()!)}
               </p>
+              <Notices list={v()!.notices} name={v()!.name} />
             </Show>
             <div class="set">
               <span />
@@ -250,8 +265,9 @@ export function HandOver() {
                 <p>{t("free", { size: bytes(v()!.free!) })}</p>
               </Show>
               <Show when={v()!.claims}>
-                <p>{t("claims", { claims: v()!.claims! })}</p>
+                <p>{t("claims", { claims: t(`claim_${v()!.claims!}` as Key) })}</p>
               </Show>
+              <Notices list={v()!.notices} name={v()!.name} />
               <p>{t("check")}</p>
               <div class="set">
                 <button onClick={() => void api.handAnswer(false)}>{t("decline")}</button>

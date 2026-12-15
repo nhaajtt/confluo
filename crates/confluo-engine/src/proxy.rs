@@ -26,12 +26,23 @@ const CACHE_FOR: Duration = Duration::from_secs(60);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A proxy to send a request through.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyTarget {
     pub host: String,
     pub port: u16,
     /// The `Proxy-Authorization` value, when the proxy wants a name and password.
     pub auth: Option<String>,
+}
+
+/// The login is never written out: a panic message or a log line must not hold it.
+impl std::fmt::Debug for ProxyTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyTarget")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("auth", &self.auth.as_ref().map(|_| "(hidden)"))
+            .finish()
+    }
 }
 
 impl ProxyTarget {
@@ -63,6 +74,78 @@ impl ProxyTarget {
     }
 }
 
+/// A proxy entry that exists but that Confluo cannot speak to (SOCKS, a proxy that wants TLS, a
+/// scheme it does not know). Going direct instead would do what the person set a proxy to prevent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unusable {
+    /// The kind of proxy: `SOCKS`, `HTTPS`, the unknown scheme, or `unreadable`.
+    pub kind: String,
+    /// Where the entry was found, in words: `the ALL_PROXY setting`, `the Windows proxy settings`.
+    pub found_in: String,
+}
+
+impl Unusable {
+    /// One sentence for the person: which kind, where, and that nothing went around it.
+    pub fn sentence(&self) -> String {
+        format!(
+            "the {} proxy set in {} cannot be used (only http:// proxies work), so the download did not go around it",
+            self.kind, self.found_in
+        )
+    }
+}
+
+/// What the settings say about the proxy for one link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// No proxy is set (or the host is on the bypass list): connect directly.
+    Direct,
+    /// Go through this one.
+    Through(ProxyTarget),
+    /// A proxy is set, and cannot be used: nothing may go out.
+    Unusable(Unusable),
+}
+
+impl Choice {
+    /// The proxy to use, when there is a usable one.
+    pub fn target(&self) -> Option<&ProxyTarget> {
+        match self {
+            Choice::Through(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The same answer with the place its entry came from.
+    fn placed(self, place: &str) -> Self {
+        match self {
+            Choice::Unusable(u) => Choice::Unusable(Unusable { found_in: place.to_string(), ..u }),
+            other => other,
+        }
+    }
+
+    /// Reads one entry (`host:port`, `http://...`, `socks5://...`).
+    fn of_entry(text: &str, place: &str) -> Self {
+        let text = text.trim();
+        let scheme = text.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+        if let Some(t) = ProxyTarget::parse(text) {
+            return Choice::Through(t);
+        }
+        let kind = match scheme.as_deref() {
+            Some(s) if s.starts_with("socks") => "SOCKS".to_string(),
+            Some("https") => "HTTPS".to_string(),
+            Some(s)
+                if s != "http"
+                    && !s.is_empty()
+                    && s.len() <= 12
+                    && s.chars().all(|c| c.is_ascii_alphanumeric()) =>
+            {
+                format!("{s}://")
+            }
+            _ => "unreadable".to_string(),
+        };
+        Choice::Unusable(Unusable { kind, found_in: place.to_string() })
+    }
+}
+
 fn basic(user: &str, password: &str) -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}")))
 }
@@ -87,7 +170,7 @@ pub struct Proxies {
 }
 
 /// Answers per (host, secure), with when they were found.
-type Cache = HashMap<(String, bool), (Instant, std::result::Result<Option<ProxyTarget>, ()>)>;
+type Cache = HashMap<(String, bool), (Instant, std::result::Result<Choice, ()>)>;
 
 impl Proxies {
     fn of(kind: Kind) -> Self {
@@ -137,7 +220,7 @@ impl Proxies {
                 if let Some((at, found)) = self.cache.lock().unwrap().get(&(host.clone(), https))
                     && at.elapsed() < CACHE_FOR
                 {
-                    return found.clone().map_err(|()| script_failed());
+                    return found.clone().map_err(|()| script_failed()).and_then(usable);
                 }
                 let asked = origin_only(url);
                 let again = asked.clone();
@@ -157,7 +240,7 @@ impl Proxies {
                     cache.clear();
                 }
                 cache.insert((host, https), (Instant::now(), found.clone()));
-                found.map_err(|()| script_failed())
+                found.map_err(|()| script_failed()).and_then(usable)
             }
         }
     }
@@ -180,7 +263,7 @@ fn origin_only(url: &Url) -> Url {
 /// default and usually finds nothing, so the rest of the settings decide. `None` when a
 /// script was named.
 #[cfg(windows)]
-fn without_script(url: &Url) -> Option<Option<ProxyTarget>> {
+fn without_script(url: &Url) -> Option<Choice> {
     let settings = win::Settings::current()?;
     if settings.script_url.is_some() {
         return None;
@@ -189,8 +272,17 @@ fn without_script(url: &Url) -> Option<Option<ProxyTarget>> {
 }
 
 #[cfg(not(windows))]
-fn without_script(_url: &Url) -> Option<Option<ProxyTarget>> {
+fn without_script(_url: &Url) -> Option<Choice> {
     None
+}
+
+/// The proxy of an answer, or the error that stops the download when the answer is unusable.
+fn usable(choice: Choice) -> Result<Option<ProxyTarget>> {
+    match choice {
+        Choice::Direct => Ok(None),
+        Choice::Through(t) => Ok(Some(t)),
+        Choice::Unusable(u) => Err(Error::Proxy(u.sentence())),
+    }
 }
 
 fn script_failed() -> crate::Error {
@@ -252,54 +344,70 @@ fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// The proxy for a link in a list such as Windows gives (`host:port`, or
-/// `http=host:port;https=host:port`; entries for protocols other than the link's, and
-/// SOCKS, are skipped).
-pub fn from_list(list: &str, https: bool) -> Option<ProxyTarget> {
+/// `http=host:port;https=host:port`; entries for protocols other than the link's are skipped).
+/// An entry that names SOCKS or a proxy that wants TLS is not skipped silently: when no entry
+/// can be used, the answer says so (`Choice::Unusable`), it is not "no proxy".
+pub fn from_list(list: &str, https: bool) -> Choice {
     let want = if https { "https" } else { "http" };
-    list.split([';', ' ', ',', '\t']).filter(|t| !t.is_empty()).find_map(|token| {
+    let place = "the Windows proxy settings";
+    let mut unusable = None;
+    for token in list.split([';', ' ', ',', '\t']).filter(|t| !t.is_empty()) {
         let (scheme, rest) = match token.split_once('=') {
             Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
             None => (None, token),
         };
-        if scheme.as_deref().is_some_and(|s| s != want) {
-            return None;
+        let socks = scheme.as_deref() == Some("socks") || rest.to_ascii_lowercase().starts_with("socks");
+        if scheme.as_deref().is_some_and(|s| s != want && s != "socks") {
+            continue;
         }
-        if rest.to_ascii_lowercase().starts_with("socks") {
-            return None;
+        if socks {
+            unusable
+                .get_or_insert(Choice::Unusable(Unusable { kind: "SOCKS".into(), found_in: place.into() }));
+            continue;
         }
-        ProxyTarget::parse(rest)
-    })
+        match Choice::of_entry(rest, place) {
+            found @ Choice::Through(_) => return found,
+            other => {
+                unusable.get_or_insert(other);
+            }
+        }
+    }
+    unusable.unwrap_or(Choice::Direct)
 }
 
 /// The proxy from environment variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`).
-pub fn from_environment(url: &Url, var: impl Fn(&str) -> Option<String>) -> Option<ProxyTarget> {
-    let get = |names: [&str; 2]| names.iter().find_map(|n| var(n).filter(|v| !v.trim().is_empty()));
+pub fn from_environment(url: &Url, var: impl Fn(&str) -> Option<String>) -> Choice {
+    let get = |names: [&'static str; 2]| {
+        names.iter().find_map(|n| var(n).filter(|v| !v.trim().is_empty()).map(|v| (*n, v)))
+    };
     let https = url.scheme() == "https";
     let chosen = if https { get(["HTTPS_PROXY", "https_proxy"]) } else { get(["HTTP_PROXY", "http_proxy"]) }
-        .or_else(|| get(["ALL_PROXY", "all_proxy"]))?;
-    let no_proxy = get(["NO_PROXY", "no_proxy"]).unwrap_or_default();
+        .or_else(|| get(["ALL_PROXY", "all_proxy"]));
+    let Some((name, chosen)) = chosen else { return Choice::Direct };
+    let no_proxy = get(["NO_PROXY", "no_proxy"]).map(|(_, v)| v).unwrap_or_default();
     let list: Vec<String> = no_proxy.split([',', ' ']).map(str::to_string).collect();
-    if bypassed(&url.host_str()?.to_ascii_lowercase(), &list) {
-        return None;
+    let Some(host) = url.host_str() else { return Choice::Direct };
+    if bypassed(&host.to_ascii_lowercase(), &list) {
+        return Choice::Direct;
     }
-    ProxyTarget::parse(&chosen)
+    Choice::of_entry(&chosen, &format!("the {} setting", name.to_ascii_uppercase()))
 }
 
 #[cfg(not(windows))]
-fn system_proxy(url: &Url) -> Option<ProxyTarget> {
+fn system_proxy(url: &Url) -> Choice {
     from_environment(url, |n| std::env::var(n).ok())
 }
 
 #[cfg(windows)]
-fn system_proxy(url: &Url) -> Option<ProxyTarget> {
-    win::resolve(&win::Settings::current()?, url)
+fn system_proxy(url: &Url) -> Choice {
+    win::Settings::current().map_or(Choice::Direct, |s| win::resolve(&s, url))
 }
 
 /// Windows' own proxy settings, through WinHTTP: what Internet Options says, including a
 /// PAC script and automatic detection.
 #[cfg(windows)]
 pub mod win {
-    use super::{ProxyTarget, bypassed, from_list};
+    use super::{Choice, bypassed, from_list};
     use url::Url;
     use windows_sys::Win32::Foundation::{FALSE, GlobalFree, TRUE};
     use windows_sys::Win32::Networking::WinHttp::{
@@ -364,20 +472,23 @@ pub mod win {
         }
     }
 
-    /// The proxy these settings give `url`, or `None` for a direct connection.
-    pub fn resolve(settings: &Settings, url: &Url) -> Option<ProxyTarget> {
+    /// The proxy these settings give `url`: direct, one to go through, or one that cannot be used.
+    pub fn resolve(settings: &Settings, url: &Url) -> Choice {
         let https = url.scheme() == "https";
         if settings.auto_detect || settings.script_url.is_some() {
             // A script or detection that says nothing useful falls back to the fixed proxy, as browsers do.
             if let Some(answer) = script(settings, url) {
-                return answer.and_then(|list| from_list(&list, https));
+                return answer
+                    .map_or(Choice::Direct, |list| from_list(&list, https).placed("the proxy script"));
             }
         }
-        let list = settings.proxy.as_deref()?;
+        let Some(list) = settings.proxy.as_deref() else { return Choice::Direct };
         if let Some(bypass) = &settings.bypass {
             let entries: Vec<String> = bypass.split([';', ',', ' ']).map(str::to_string).collect();
-            if bypassed(&url.host_str()?.to_ascii_lowercase(), &entries) {
-                return None;
+            match url.host_str() {
+                Some(host) if bypassed(&host.to_ascii_lowercase(), &entries) => return Choice::Direct,
+                None => return Choice::Direct,
+                _ => {}
             }
         }
         from_list(list, https)
@@ -495,7 +606,7 @@ mod tests {
 
     #[test]
     fn proxy_lists_in_the_forms_windows_uses() {
-        let p = |l, https| from_list(l, https).map(|t| (t.host, t.port));
+        let p = |l, https| from_list(l, https).target().map(|t| (t.host.clone(), t.port));
         assert_eq!(p("proxy.corp:8080", true), Some(("proxy.corp".into(), 8080)));
         assert_eq!(p("http=a:1;https=b:2", true), Some(("b".into(), 2)));
         assert_eq!(p("http=a:1;https=b:2", false), Some(("a".into(), 1)));
@@ -504,6 +615,39 @@ mod tests {
         assert_eq!(p("http://p.example", false), Some(("p.example".into(), 80)));
         assert_eq!(p("", false), None);
         assert_eq!(p("[::1]:3128", false), Some(("::1".into(), 3128)));
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_used_is_said_and_never_read_as_no_proxy() {
+        let https = Url::parse("https://files.example.com/x").unwrap();
+        let var =
+            |name: &'static str, value: &'static str| move |n: &str| (n == name).then(|| value.to_string());
+        let kinds = [
+            ("ALL_PROXY", "socks5://127.0.0.1:9050", "SOCKS", "the ALL_PROXY setting"),
+            ("https_proxy", "https://p:8443", "HTTPS", "the HTTPS_PROXY setting"),
+            ("HTTPS_PROXY", "ftp://p:21", "ftp://", "the HTTPS_PROXY setting"),
+            ("HTTPS_PROXY", "http://", "unreadable", "the HTTPS_PROXY setting"),
+        ];
+        for (name, value, kind, place) in kinds {
+            let Choice::Unusable(u) = from_environment(&https, var(name, value)) else {
+                panic!("{name}={value} was not called unusable");
+            };
+            assert_eq!((u.kind.as_str(), u.found_in.as_str()), (kind, place), "{name}={value}");
+            let said = u.sentence();
+            assert!(said.contains(kind) && said.contains(place), "{said}");
+        }
+        // The same entry on the NO_PROXY list is still not sent anywhere.
+        let both = |n: &str| match n {
+            "ALL_PROXY" => Some("socks5://h:1".to_string()),
+            "NO_PROXY" => Some("files.example.com".to_string()),
+            _ => None,
+        };
+        assert_eq!(from_environment(&https, both), Choice::Direct);
+        // A list with a usable entry beside a SOCKS one uses the usable one.
+        assert_eq!(from_list("socks=s:1080;http=a:3", false).target().map(|t| t.port), Some(3));
+        assert!(matches!(from_list("socks=s:1080", false), Choice::Unusable(u) if u.kind == "SOCKS"));
+        assert!(matches!(from_list("socks5://s:1080", true), Choice::Unusable(_)));
+        assert!(matches!(from_list("https://p:1", true), Choice::Unusable(u) if u.kind == "HTTPS"));
     }
 
     #[test]
@@ -558,11 +702,11 @@ mod tests {
             ("HTTP_PROXY", "http://p:8080"),
             ("NO_PROXY", "internal.example"),
         ]);
-        assert_eq!(from_environment(&https, e).unwrap().port, 3128);
-        assert_eq!(from_environment(&http, e).unwrap().port, 8080);
-        assert!(from_environment(&Url::parse("https://a.internal.example/").unwrap(), e).is_none());
-        assert_eq!(from_environment(&https, env(&[("all_proxy", "q:1")])).unwrap().host, "q");
-        assert!(from_environment(&https, env(&[])).is_none());
+        assert_eq!(from_environment(&https, e).target().unwrap().port, 3128);
+        assert_eq!(from_environment(&http, e).target().unwrap().port, 8080);
+        assert_eq!(from_environment(&Url::parse("https://a.internal.example/").unwrap(), e), Choice::Direct);
+        assert_eq!(from_environment(&https, env(&[("all_proxy", "q:1")])).target().unwrap().host, "q");
+        assert_eq!(from_environment(&https, env(&[])), Choice::Direct);
     }
 
     #[test]

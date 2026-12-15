@@ -28,7 +28,7 @@ impl Route {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Spec {
     /// The primary link first, then optional mirrors of the same file.
     pub urls: Vec<Url>,
@@ -39,6 +39,21 @@ pub struct Spec {
     pub checksum: Option<Checksum>,
     /// A minisign public key to check a signature beside the file with.
     pub minisign_key: Option<String>,
+}
+
+/// The links and headers of a download may hold the person's login: neither is written out in full.
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let links: Vec<String> = self.urls.iter().map(crate::link::redact).collect();
+        f.debug_struct("Spec")
+            .field("urls", &links)
+            .field("dir", &self.dir)
+            .field("file_name", &self.file_name)
+            .field("headers", &crate::link::headers_for_debug(&self.headers))
+            .field("checksum", &self.checksum)
+            .field("minisign_key", &self.minisign_key)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -59,8 +74,15 @@ pub struct Config {
     pub write_chunk: usize,
     pub journal_interval: Duration,
     pub tick: Duration,
+    /// When the first link fails and a spare could take over without a checksum to judge the
+    /// result: start again from zero on the spare at once, however much was done (otherwise only
+    /// when less than 64 MiB is done; with more, the person is told and decides).
+    pub restart_on_spare: bool,
     /// Fail when nothing arrived for this long despite retries. `None` waits forever.
     pub give_up_after: Option<Duration>,
+    /// The PC is kept awake only while bytes moved within this time (a minute by default); a
+    /// download that only retries, or waits for a network, lets the PC sleep as it is set to.
+    pub awake_for: Duration,
     /// Limit shared by every route of this download (and possibly other downloads).
     pub limiter: Arc<Limiter>,
     /// Resolution of the progress map in snapshots.
@@ -102,7 +124,9 @@ impl Default for Config {
             write_chunk: 256 * 1024,
             journal_interval: Duration::from_millis(500),
             tick: Duration::from_millis(250),
+            restart_on_spare: false,
             give_up_after: None,
+            awake_for: Duration::from_secs(60),
             limiter: Arc::default(),
             map_cells: 256,
             tls: None,
@@ -124,6 +148,17 @@ pub enum Command {
     Pause,
     /// Stop and delete the partial file.
     Cancel,
+    /// Keep going, but drop what the first link gave and start again from the beginning on the
+    /// other link (a spare). Ignored when there is no spare.
+    OtherLink,
+}
+
+impl Command {
+    /// Whether this command ends the run (a pause or a cancel). `OtherLink` only changes where
+    /// the bytes come from.
+    pub fn halts(self) -> bool {
+        matches!(self, Command::Pause | Command::Cancel)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +238,9 @@ pub struct Snapshot {
     /// How long the last flush of the partial file to disk took, in milliseconds.
     pub flush_ms: u32,
     pub notes: Vec<String>,
+    /// Another link that may be the same file is ready, and nothing proves it: the person can
+    /// start again from it (`Command::OtherLink`).
+    pub other_link: bool,
     /// Set when a certificate authority outside the public list vouches for the
     /// connection (named here): whoever controls it can read the download.
     pub read_by: Option<String>,
