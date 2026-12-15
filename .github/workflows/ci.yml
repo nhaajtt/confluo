@@ -80,7 +80,7 @@ jobs:
         with:
           toolchain: nightly
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --version 0.13.1 --locked
+        run: cargo +stable install cargo-fuzz --version 0.13.1 --locked
       - name: Run each target for a minute
         working-directory: fuzz
         run: |

@@ -212,6 +212,7 @@ mod read_by_tests {
     use super::*;
 
     /// The chain a public site (letsencrypt.org) sent in December 2026: leaf and three intermediates.
+    #[cfg(windows)]
     fn lets_encrypt() -> Vec<CertificateDer<'static>> {
         [
             &include_bytes!("../tests/data/le-chain-1.der")[..],
