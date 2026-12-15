@@ -25,7 +25,13 @@ export const handBusy = () => ["connecting", "waiting", "asking", "running"].inc
 
 /// How a job ended, in the language of the window; what the engine says in English when there is no code for it.
 function why(v: HandView): string {
-  return v.reason ? t(v.reason as Key) : v.message;
+  if (!v.reason) return v.message;
+  // A disk or a local fault has a detail from the system; it is shown as it is, after the words of the window.
+  const detail =
+    (v.reason === "errDisk" || v.reason === "errLocal") && v.message.includes(": ")
+      ? v.message.slice(v.message.indexOf(": ") + 2)
+      : "";
+  return detail ? `${t(v.reason as Key)} ${detail}` : t(v.reason as Key);
 }
 
 function left(secs: number): string {

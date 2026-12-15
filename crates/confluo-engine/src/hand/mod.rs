@@ -135,6 +135,31 @@ pub enum Error {
     Disk(#[from] io::Error),
 }
 
+impl Error {
+    /// A fixed word for the reason, for a window that says it in its own language. It carries nothing
+    /// a stranger sent. `err.disk` and `err.local` have details (`to_string`) that stay as they are.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Error::Code(_) => "errCode",
+            Error::Unreachable => "errUnreachable",
+            Error::Refused => "errRefused",
+            Error::Protocol => "errProtocol",
+            Error::Gone => "errGone",
+            Error::Offer(_) => "errOffer",
+            Error::Declined => "errDeclined",
+            Error::Stopped => "errStopped",
+            Error::NoSpace => "errNoSpace",
+            Error::Corrupt => "errCorrupt",
+            Error::NotWhole => "errNotWhole",
+            Error::LinksDown => "errLinksDown",
+            Error::Stalled => "errStalled",
+            Error::Expired => "errExpired",
+            Error::Local(_) => "errLocal",
+            Error::Disk(_) => "errDisk",
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Reads exactly `buf.len()` bytes at `offset`.

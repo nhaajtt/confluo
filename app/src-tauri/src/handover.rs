@@ -167,6 +167,7 @@ pub fn send(app: AppHandle, hand: Arc<Hand>, path: String, on: Vec<String>) -> R
                     *v = HandView {
                         role: "send",
                         phase: "failed",
+                        reason: e.reason(),
                         message: e.to_string(),
                         ..HandView::default()
                     };
@@ -321,6 +322,7 @@ pub fn receive(
             }
             Err(e) => show(&app, &hand, |v| {
                 v.phase = "failed";
+                v.reason = e.reason();
                 v.message = e.to_string();
             }),
         }
