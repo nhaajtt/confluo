@@ -273,3 +273,24 @@ async fn file_larger_than_4_gib_is_exact() {
     assert_eq!(got, size);
     assert_same(&path, 61, size);
 }
+
+/// How fast a download runs on loopback, for comparing the speed before and after a change to the
+/// disk queue. Prints the speed of three runs; the file is checked each time. Timed: run alone
+/// with `--release -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "timed: run alone on a quiet PC, release build"]
+async fn numbers_a_download_on_loopback() {
+    let size = 1024 * MIB;
+    let srv = Server::local(Behavior { size, seed: 71, ..Default::default() }).await;
+    for n in 1..=3 {
+        let dir =
+            tempfile::tempdir_in(std::env::var("CONFLUO_TEST_DIR").unwrap_or_else(|_| ".".into())).unwrap();
+        let started = Instant::now();
+        let (result, _) = run(spec(dir.path(), &srv.url()), Config::default(), vec![Route::system()]).await;
+        let secs = started.elapsed().as_secs_f64();
+        let Ok(Outcome::Completed { path, size: got, .. }) = result else { panic!("{result:?}") };
+        assert_eq!(got, size);
+        println!("download run {n}: 1 GiB in {secs:.2} s = {:.0} MiB/s", 1024.0 / secs);
+        assert_same(&path, 71, size);
+    }
+}

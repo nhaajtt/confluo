@@ -1,8 +1,8 @@
 //! The partial file and its single writer thread.
 //!
 //! All connections hand their data to one thread that owns one file handle and
-//! writes at explicit offsets. The queue between them is bounded, so a slow disk
-//! slows the sockets down instead of filling memory.
+//! writes at explicit offsets. The queue between them is bounded in bytes (and in
+//! messages), so a slow disk slows the sockets down instead of filling memory.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -11,12 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::ranges::RangeSet;
 
 /// Messages queued for the writer; each holds at most one coalesced buffer.
 const QUEUE_SLOTS: usize = 64;
+/// Bytes that may wait for the disk. A piece larger than this waits until the queue is empty and
+/// then goes alone.
+pub const QUEUE_BYTES: usize = 64 << 20;
 
 enum Cmd {
     Write {
@@ -43,10 +46,17 @@ pub struct DiskStats {
 pub struct DiskWriter {
     tx: mpsc::Sender<Cmd>,
     pub stats: Arc<DiskStats>,
+    /// One permit for each byte that may still be queued.
+    room: Arc<Semaphore>,
     done: Arc<Mutex<RangeSet>>,
     /// Why the writer thread stopped, kept so that every later caller is told the
     /// real cause (a full disk, say) and not just that the writer is gone.
     error: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
+}
+
+/// What a write of this many bytes holds of the room: a piece larger than the room holds all of it.
+fn permits(len: u64) -> usize {
+    (len as usize).min(QUEUE_BYTES)
 }
 
 fn write_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
@@ -79,7 +89,8 @@ impl DiskWriter {
         let stats = Arc::new(DiskStats::default());
         let done = Arc::new(Mutex::new(done));
         let error = Arc::new(Mutex::new(None));
-        let (t_stats, t_done, t_error) = (stats.clone(), done.clone(), error.clone());
+        let room = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let (t_stats, t_done, t_error, t_room) = (stats.clone(), done.clone(), error.clone(), room.clone());
         #[cfg(test)]
         let slow = SLOW_WRITE.with(std::cell::Cell::get);
         #[cfg(test)]
@@ -87,6 +98,14 @@ impl DiskWriter {
         std::thread::Builder::new()
             .name("confluo-disk".into())
             .spawn(move || {
+                // Whoever waits for room when the thread ends must be told, not left waiting.
+                struct CloseRoom(Arc<Semaphore>);
+                impl Drop for CloseRoom {
+                    fn drop(&mut self) {
+                        self.0.close();
+                    }
+                }
+                let _close = CloseRoom(t_room.clone());
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
                         Cmd::Write { offset, data } => {
@@ -107,6 +126,7 @@ impl DiskWriter {
                             let res = write_at(&file, &data, offset);
                             t_stats.write_nanos.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             t_stats.queued.fetch_sub(len, Ordering::Relaxed);
+                            t_room.add_permits(permits(len));
                             match res {
                                 Ok(()) => {
                                     t_done.lock().unwrap().insert(offset, offset + len);
@@ -138,7 +158,7 @@ impl DiskWriter {
                 }
             })
             .expect("spawn disk thread");
-        Self { tx, stats, done, error }
+        Self { tx, stats, room, done, error }
     }
 
     fn failure(&self) -> io::Error {
@@ -150,7 +170,11 @@ impl DiskWriter {
 
     /// Queues a write. Waits when the disk is behind.
     pub async fn write(&self, offset: u64, data: Bytes) -> io::Result<()> {
-        self.stats.queued.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let len = data.len() as u64;
+        // Room in bytes first: the permits are given back by the writer thread once the bytes are on disk.
+        let permit = self.room.acquire_many(permits(len) as u32).await.map_err(|_| self.failure())?;
+        permit.forget();
+        self.stats.queued.fetch_add(len, Ordering::Relaxed);
         self.tx.send(Cmd::Write { offset, data }).await.map_err(|_| self.failure())
     }
 
@@ -190,9 +214,11 @@ impl DiskWriter {
         self.done.lock().unwrap().remove(start, end);
     }
 
-    /// How full the queue is, 0.0..=1.0.
+    /// How full the queue is, 0.0..=1.0 (by messages or by bytes, whichever is fuller).
     pub fn pressure(&self) -> f64 {
-        1.0 - self.tx.capacity() as f64 / QUEUE_SLOTS as f64
+        let slots = 1.0 - self.tx.capacity() as f64 / QUEUE_SLOTS as f64;
+        let bytes = 1.0 - self.room.available_permits() as f64 / QUEUE_BYTES as f64;
+        slots.max(bytes)
     }
 }
 
@@ -450,6 +476,65 @@ pub fn free_space(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn working_set_mib() -> f64 {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", std::process::id()), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let kib: String =
+            text.trim().rsplit("\",\"").next().unwrap_or("").chars().filter(char::is_ascii_digit).collect();
+        kib.parse::<f64>().unwrap_or(0.0) / 1024.0
+    }
+
+    /// A slow disk and 16 MiB pieces: what waits for the disk is counted in bytes, not in slots.
+    #[tokio::test]
+    async fn a_slow_disk_holds_at_most_64_mib_of_big_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_part(&dir.path().join("a.part"), Some(32 << 20), true).unwrap();
+        SLOW_WRITE.with(|s| s.set(std::time::Duration::from_millis(25)));
+        let w = DiskWriter::start(file, RangeSet::new());
+        SLOW_WRITE.with(|s| s.set(std::time::Duration::ZERO));
+        let before = working_set_mib();
+        // The memory is read by another thread: asking the system takes long enough to let the disk catch up.
+        let (stop, peak_ws) =
+            (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let sampler = {
+            let (stop, peak) = (stop.clone(), peak_ws.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    peak.fetch_max(working_set_mib() as u64, Ordering::Relaxed);
+                }
+            })
+        };
+        let mut peak_queued = 0u64;
+        for i in 0..80u64 {
+            w.write((i % 2) << 24, Bytes::from(vec![7u8; 16 << 20])).await.unwrap();
+            peak_queued = peak_queued.max(w.stats.queued.load(Ordering::Relaxed));
+        }
+        stop.store(true, Ordering::Relaxed);
+        sampler.join().unwrap();
+        let peak_ws = peak_ws.load(Ordering::Relaxed) as f64;
+        w.sync().await.unwrap();
+        println!(
+            "slow disk, 80 pieces of 16 MiB: {before:.0} MiB before, {peak_ws:.0} MiB at most, {} MiB queued at most",
+            peak_queued >> 20
+        );
+        assert!(peak_queued <= QUEUE_BYTES as u64, "{} MiB queued", peak_queued >> 20);
+        assert!(peak_ws - before < 200.0, "{:.0} MiB more", peak_ws - before);
+    }
+
+    #[tokio::test]
+    async fn a_piece_larger_than_the_queue_goes_through_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_part(&dir.path().join("a.part"), Some(100 << 20), true).unwrap();
+        let w = DiskWriter::start(file, RangeSet::new());
+        w.write(0, Bytes::from(vec![1u8; 10 << 20])).await.unwrap();
+        w.write(0, Bytes::from(vec![2u8; 100 << 20])).await.unwrap();
+        w.write(0, Bytes::from(vec![3u8; 1 << 20])).await.unwrap();
+        assert_eq!(w.sync().await.unwrap().total(), 100 << 20);
+    }
 
     #[tokio::test]
     async fn out_of_order_writes_land_and_sync_reports_them() {
