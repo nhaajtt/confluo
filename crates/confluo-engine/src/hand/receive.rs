@@ -80,7 +80,7 @@ pub struct ReceiveOptions {
 
 impl ReceiveOptions {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, via: vec![Via::Default], lanes: 2, progress: None, cancel: None, client: None }
+        Self { dir, via: vec![Via::Default], lanes: 3, progress: None, cancel: None, client: None }
     }
 }
 
@@ -863,7 +863,7 @@ async fn transfer(
         }
     }
     pile.todo.retain(|i| !pile.have[*i as usize]);
-    let writer = DiskWriter::start_flushing(part.file.try_clone()?, on_disk);
+    let writer = DiskWriter::start(part.file.try_clone()?, on_disk);
     let run = Arc::new(Run {
         code: code.clone(),
         cfg: cfg.clone(),

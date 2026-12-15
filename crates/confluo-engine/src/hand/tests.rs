@@ -1046,6 +1046,7 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
         .into();
         let mut sv: Connection = ServerConnection::new(crypto::server_config().unwrap()).unwrap().into();
         let mut wire = Vec::new();
+        let mut got = vec![0u8; PIECE];
         let mut pump = |from: &mut Connection, to: &mut Connection| {
             wire.clear();
             while from.wants_write() {
@@ -1055,6 +1056,11 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
             while !r.is_empty() {
                 to.read_tls(&mut r).unwrap();
                 to.process_new_packets().unwrap();
+                while let Ok(n) = to.reader().read(&mut got) {
+                    if n == 0 {
+                        break;
+                    }
+                }
             }
         };
         while c.is_handshaking() || sv.is_handshaking() {
@@ -1063,7 +1069,6 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
         }
         sv.writer().write_all(&[]).unwrap();
         let data = vec![7u8; PIECE];
-        let mut got = vec![0u8; PIECE];
         let t = Instant::now();
         for _ in 0..GIB / PIECE {
             let mut left = &data[..];
@@ -1071,11 +1076,6 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
                 let n = sv.writer().write(left).unwrap();
                 left = &left[n..];
                 pump(&mut sv, &mut c);
-                while let Ok(n) = c.reader().read(&mut got) {
-                    if n == 0 {
-                        break;
-                    }
-                }
             }
         }
         println!("stage cipher: {:.0} MiB/s (encrypt and decrypt, one thread, no socket)", rate(t));
@@ -1110,9 +1110,9 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
     );
     drop(tls);
     let _ = server.await;
-    // Writing: the writer thread, then the flush at the end, plain and flushing as it goes.
-    for flushing in [false, true] {
-        let out = dir.path().join(format!("out-{flushing}.bin"));
+    // Writing: the writer thread, then the flush at the end (what makes the file durable).
+    {
+        let out = dir.path().join("out.bin");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -1120,11 +1120,7 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
             .read(true)
             .open(&out)
             .unwrap();
-        let w = if flushing {
-            crate::disk::DiskWriter::start_flushing(file, Default::default())
-        } else {
-            crate::disk::DiskWriter::start(file, Default::default())
-        };
+        let w = crate::disk::DiskWriter::start(file, Default::default());
         let data = bytes::Bytes::from(vec![9u8; PIECE]);
         let t = Instant::now();
         for i in 0..GIB / PIECE {
@@ -1133,8 +1129,7 @@ async fn the_stages_of_a_hand_over_each_on_its_own() {
         let queued = t.elapsed();
         w.sync().await.unwrap();
         println!(
-            "stage write ({}): {:.0} MiB/s until the last piece is handed over, {:.0} MiB/s with the flush at the end ({:.0} ms of it after the last piece)",
-            if flushing { "flushing as it goes" } else { "flush only at the end" },
+            "stage write: {:.0} MiB/s until the last piece is handed over, {:.0} MiB/s with the flush at the end ({:.0} ms of it after the last piece)",
             (GIB >> 20) as f64 / queued.as_secs_f64(),
             rate(t),
             (t.elapsed() - queued).as_secs_f64() * 1000.0
