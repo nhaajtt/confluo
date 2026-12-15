@@ -211,6 +211,8 @@ fn linked_run(
 #[ignore = "timed: run alone on a quiet PC"]
 fn numbers_shares_of_the_sum() {
     let mib = 1024.0 * 1024.0;
+    let mut shares = Vec::new();
+    let mut misses: Vec<String> = Vec::new();
     for run in 1..=5 {
         let (t, exact, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, None);
         let t = t.unwrap();
@@ -220,13 +222,10 @@ fn numbers_shares_of_the_sum() {
             64.0 / t / 6.0 * 100.0
         );
         assert!(exact);
-        assert!(
-            64.0 / t / 6.0 >= 0.85,
-            "run {run}: {:.0} % of the sum, 85 % is the least",
-            64.0 / t / 6.0 * 100.0
-        );
+        shares.push(64.0 / t / 6.0);
         let _ = mib;
     }
+    println!("shares of the sum, all five runs: {shares:.3?}");
     // Fast link cut at 6 s.
     let (t, exact, _) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], Some(6.0), None);
     let t = t.unwrap();
@@ -237,15 +236,29 @@ fn numbers_shares_of_the_sum() {
         (t - 6.0) / rest
     );
     assert!(exact);
-    assert!((t - 6.0) / rest <= 1.3, "the rest took {:.2} times what the slow link needs", (t - 6.0) / rest);
+    if (t - 6.0) / rest > 1.3 {
+        misses.push(format!(
+            "cut: the rest took {:.2} times what the slow link needs, 1.3 is the most",
+            (t - 6.0) / rest
+        ));
+    }
     // Both cut at 6 s: an error within 10 s.
     let (t, _, secs) = linked_run(64 << 20, [Some(4 << 20), Some(2 << 20)], None, Some(6.0));
-    assert!(t.is_none(), "both links were cut and it still finished");
-    assert!(secs - 6.0 <= 10.0, "the error came {:.1} s after the cut, 10 s is the most", secs - 6.0);
+    if t.is_some() {
+        misses.push("both links were cut and it still finished".into());
+    }
+    if secs - 6.0 > 10.0 {
+        misses.push(format!("both cut: the error came {:.1} s after the cut, 10 s is the most", secs - 6.0));
+    }
     println!(
         "both cut at 6 s: {}",
         t.map_or("ended with an error".to_string(), |t| format!("finished in {t:.1} s (not cut)"))
     );
+    // The aim: every run at least 85 % of the sum. Everything is printed above before it is judged.
+    if !shares.iter().all(|s| *s >= 0.85) {
+        misses.push(format!("shares of the sum {shares:.3?}, 85 % is the least"));
+    }
+    assert!(misses.is_empty(), "aims not reached: {misses:?}");
 }
 
 #[test]

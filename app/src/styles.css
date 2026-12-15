@@ -188,3 +188,13 @@ main { display: flex; flex-direction: column; min-height: 0; padding: 10px 0 0; 
 .proof .ask { display: flex; flex-wrap: wrap; gap: .2em 1.1em; align-items: baseline; margin-top: .25em; color: var(--soft); }
 .proof .ask button { font-weight: 600; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .22em; }
 .proof .ask button:hover { color: var(--accent); }
+.hand .main { background: var(--accent); color: var(--on-accent); padding: 9px 20px; font-weight: 700; text-decoration: none; }
+.hand .main:hover:not(:disabled) { background: var(--ink); color: var(--ground); }
+.hand .main:disabled { background: var(--fill); color: var(--soft); }
+.hand .warn { color: var(--accent); }
+.hand .lane.gone { color: var(--soft); }
+.hand-progress > div { height: 8px; background: var(--fill); }
+.hand-progress > div > i { display: block; height: 100%; background: var(--accent); transition: width .3s var(--out); }
+.open-setup.busy { color: var(--accent); }
+.hand .switch > span { min-width: 0; overflow-wrap: anywhere; }
+.hand .switch small { white-space: normal; }

@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod handover;
+
 use confluo_bridge::{Keeper, Offer};
 use confluo_engine::manager::{Event, ItemView, Manager, NewDownload, Settings};
 use serde::Serialize;
@@ -21,6 +23,7 @@ struct App {
     /// Whether links sent by the browser start by themselves or wait for a click.
     autostart: Arc<AtomicBool>,
     state_dir: PathBuf,
+    hand: Arc<handover::Hand>,
 }
 
 #[derive(Serialize)]
@@ -162,6 +165,50 @@ fn set_bridge_autostart(app: State<'_, App>, autostart: bool) {
     let _ = std::fs::write(app.state_dir.join("bridge-autostart"), if autostart { "1" } else { "0" });
 }
 
+#[tauri::command]
+fn hand_networks() -> Vec<handover::NetView> {
+    handover::networks()
+}
+
+#[tauri::command]
+fn hand_view(app: State<'_, App>) -> handover::HandView {
+    handover::view(&app.hand)
+}
+
+#[tauri::command]
+fn hand_send(handle: AppHandle, app: State<'_, App>, path: String, on: Vec<String>) -> Result<(), String> {
+    handover::send(handle, app.hand.clone(), path, on)
+}
+
+#[tauri::command]
+fn hand_receive(handle: AppHandle, app: State<'_, App>, code: String, on: Vec<String>) -> Result<(), String> {
+    let dir = app.manager.settings().download_dir;
+    handover::receive(handle, app.hand.clone(), code, dir, on)
+}
+
+#[tauri::command]
+fn hand_answer(app: State<'_, App>, accept: bool) {
+    handover::answer(&app.hand, accept);
+}
+
+#[tauri::command]
+fn hand_stop(app: State<'_, App>) {
+    handover::stop(&app.hand);
+}
+
+#[tauri::command]
+fn hand_clear(handle: AppHandle, app: State<'_, App>) {
+    handover::clear(&handle, &app.hand);
+}
+
+/// Shows the file that was taken from another PC in the file manager.
+#[tauri::command]
+fn hand_reveal(app: State<'_, App>) -> Result<(), String> {
+    let path =
+        handover::saved_path(&app.hand).filter(|p| p.exists()).ok_or("the file is not there any more")?;
+    show_in_folder(&path).map_err(|e| e.to_string())
+}
+
 fn finished_path(app: &App, id: u64) -> Option<PathBuf> {
     let item = app.manager.list().into_iter().find(|i| i.id == id)?;
     // The saved list is a file on disk; a path in it is only followed inside the download's own folder.
@@ -274,7 +321,7 @@ fn main() {
                 Ok::<_, std::io::Error>((manager, bridge))
             })?;
             forward_events(app.handle().clone(), &manager);
-            app.manage(App { manager, token, bridge, autostart, state_dir });
+            app.manage(App { manager, token, bridge, autostart, state_dir, hand: Arc::default() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -292,7 +339,15 @@ fn main() {
             routes,
             bridge,
             set_bridge_autostart,
-            reveal
+            reveal,
+            hand_networks,
+            hand_view,
+            hand_send,
+            hand_receive,
+            hand_answer,
+            hand_stop,
+            hand_clear,
+            hand_reveal
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Confluo");

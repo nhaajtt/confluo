@@ -2,6 +2,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
 import { addLinks, message, pauseAll, resumeAll, run, setSetupOpen, setupOpen } from "./actions";
 import { Files } from "./files";
+import { handBusy, HandOver, handOpen, setHandOpen, watchHand } from "./handover";
+import { t } from "./handtext";
 import { parseLinks, percent, split } from "./format";
 import { type FileStrip, Lines, type Scene } from "./lines";
 import mark from "./mark.png";
@@ -171,6 +173,9 @@ export default function App() {
   };
 
   onMount(() => {
+    let unwatch: (() => void) | undefined;
+    void watchHand().then((un) => (unwatch = un));
+    onCleanup(() => unwatch?.());
     let lines: Lines;
     try {
       lines = new Lines(canvas, scene);
@@ -216,6 +221,9 @@ export default function App() {
           <img src={mark} alt="" draggable={false} />
           Confluo
         </h1>
+        <button class="open-setup" classList={{ busy: handBusy() }} aria-haspopup="dialog" onClick={() => setHandOpen(true)}>
+          {t("open")}
+        </button>
         <button class="open-setup" aria-haspopup="dialog" onClick={() => setSetupOpen(true)}>
           Setup
         </button>
@@ -229,6 +237,9 @@ export default function App() {
         <Field />
         <Files />
       </main>
+      <Show when={handOpen()}>
+        <HandOver />
+      </Show>
       <Show when={setupOpen() && settings()}>
         <Setup />
       </Show>

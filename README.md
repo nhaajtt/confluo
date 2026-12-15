@@ -393,6 +393,34 @@ Everything a server sends back is treated as hostile: a hash is taken only from 
 exactly the downloaded file, a Metalink is read without any entity or DTD and its mirror
 addresses are never used, and each parser has a fuzz target (`fuzz/`).
 
+## Hand over: one file to another PC
+
+Hand over gives one file from this PC to another PC that runs Confluo, over the networks they
+share, with no account and no server in between. Pick the file in the window (or run
+`confluo send <file>`), and you get a code. The other person pastes it into "Take a file" (or runs
+`confluo receive`, which asks for the code so that it does not stay in the history of the
+terminal), sees the name and size, and says yes or no before anything is saved.
+
+- **Who can reach what.** Nothing listens until you make a code, and then only on the networks you
+  ticked: by default the private addresses of real network cards; public addresses, VPNs and
+  virtual adapters are left unticked, with the reason beside them. Never every address. The
+  connection is TLS 1.3 with a post-quantum key exchange (`X25519MLKEM768`) and nothing else; a
+  stranger who does not know the name derived from the code gets no byte back, and one who does
+  must still prove he knows the secret inside the connection. The code works for one receiver, for
+  15 minutes to begin, and the sender sees which address took the file. Whoever has the code can
+  take the file once, so send it only to the person it is for.
+- **What arrives is what was read.** Every piece carries its own BLAKE3 hash and is checked before
+  it is written; a file counts as whole only when the disk has every piece, and the sender
+  agrees on the hash over all of them. A stop by the person removes the part, as for a download.
+- **Windows.** The first time, Windows asks whether to allow Confluo on the network; the rule it
+  makes stays until you remove it. Confluo reads (and never changes) whether Windows calls a
+  network public or private, and says so when it is public, because that is where the other PC
+  is usually kept out. The PC is kept awake while a hand over or a download runs, and let go when
+  none does.
+- **Words.** The window is in English and Vietnamese (the language of the system chooses).
+
+Measured on one PC with pretend links (127.0.0.x, 5 runs): 64 MiB over a 4 and a 2 MiB/s link reached 80 to 83 % of the sum of the two (the aim was 85 %); with the fast link cut in the middle the file still arrived byte for byte, in 1.07 times what the slow link needs for the rest; with both cut it stopped with an error within 10 s; 2 GiB with no limit on loopback ran at 409 MiB/s. Not tried: two real PCs over a real Wi-Fi and a cable.
+
 ## Is it what it says?
 
 When a finished file is a program behind the name of a picture, a document, an archive or a film

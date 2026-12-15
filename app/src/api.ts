@@ -120,6 +120,35 @@ export interface BridgeInfo {
   autostart: boolean;
 }
 
+export interface HandNetwork {
+  label: string;
+  ip: string;
+  ticked: boolean;
+  note: string | null;
+  warning: string | null;
+}
+
+export interface HandView {
+  role: "" | "send" | "receive";
+  phase: "" | "idle" | "connecting" | "waiting" | "asking" | "running" | "done" | "failed";
+  name: string;
+  size: number;
+  done: number;
+  code: string;
+  listening: string[];
+  warnings: string[];
+  from: string | null;
+  seconds_left: number;
+  lanes: { network: string; bytes: number; alive: boolean }[];
+  check: string;
+  claims: string | null;
+  free: number | null;
+  message: string;
+  /** Why a send ended, as a code the window has words for; empty when `message` says it. */
+  reason: string;
+  saved: boolean;
+}
+
 export const api = {
   list: () => invoke<Item[]>("list"),
   add: (n: NewDownload) => invoke<number>("add", { new: n }),
@@ -136,7 +165,19 @@ export const api = {
   bridge: () => invoke<BridgeInfo>("bridge"),
   setBridgeAutostart: (autostart: boolean) => invoke<void>("set_bridge_autostart", { autostart }),
   reveal: (id: number) => invoke<void>("reveal", { id }),
+  handNetworks: () => invoke<HandNetwork[]>("hand_networks"),
+  handView: () => invoke<HandView>("hand_view"),
+  handSend: (path: string, on: string[]) => invoke<void>("hand_send", { path, on }),
+  handReceive: (code: string, on: string[]) => invoke<void>("hand_receive", { code, on }),
+  handAnswer: (accept: boolean) => invoke<void>("hand_answer", { accept }),
+  handStop: () => invoke<void>("hand_stop"),
+  handClear: () => invoke<void>("hand_clear"),
+  handReveal: () => invoke<void>("hand_reveal"),
 };
+
+export function onHand(handle: (v: HandView) => void): Promise<UnlistenFn> {
+  return listen<HandView>("confluo://hand", (e) => handle(e.payload));
+}
 
 export function onEvents(handlers: {
   item: (i: Item) => void;
