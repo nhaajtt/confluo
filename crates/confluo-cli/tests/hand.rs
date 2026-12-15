@@ -30,6 +30,9 @@ fn write_file(path: &Path, size: u64) {
         f.write_all(&chunk[..n]).unwrap();
         left -= n as u64;
     }
+    // The file is on the disk before the test goes on: a big source file that is still being written
+    // back by the system would take the disk from the transfer that is measured.
+    f.into_inner().unwrap().sync_all().unwrap();
 }
 
 fn same(a: &Path, b: &Path) -> bool {
