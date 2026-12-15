@@ -1,5 +1,6 @@
 //! The Confluo download engine.
 
+pub mod awake;
 pub mod disk;
 pub mod dns;
 pub mod download;

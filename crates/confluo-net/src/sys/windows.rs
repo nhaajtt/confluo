@@ -84,6 +84,7 @@ unsafe fn wide(p: *const u16) -> String {
 struct NetInfo {
     network: String,
     cost: u32,
+    category: i32,
 }
 
 fn guid_text(g: &windows::core::GUID) -> String {
@@ -125,13 +126,16 @@ fn network_list() -> std::collections::HashMap<String, NetInfo> {
                 connections.Next(&mut one, Some(&raw mut got))?;
                 let Some(connection) = one[0].take().filter(|_| got > 0) else { break };
                 let Ok(id) = connection.GetAdapterId() else { continue };
-                let network = connection
-                    .GetNetwork()
-                    .and_then(|n| n.GetName())
+                let found = connection.GetNetwork();
+                let network = found
+                    .as_ref()
+                    .ok()
+                    .and_then(|n| n.GetName().ok())
                     .map(|name| name.display().to_string())
                     .unwrap_or_default();
+                let category = found.as_ref().ok().and_then(|n| n.GetCategory().ok()).map_or(-1, |c| c.0);
                 let cost = connection.cast::<INetworkConnectionCost>().and_then(|c| c.GetCost()).unwrap_or(0);
-                out.insert(guid_text(&id), NetInfo { network, cost });
+                out.insert(guid_text(&id), NetInfo { network, cost, category });
             }
         }
         Ok(out)
@@ -157,6 +161,7 @@ pub(crate) fn list_interfaces() -> io::Result<Vec<Interface>> {
         if let Some(n) = nets.get(&i.name.to_ascii_uppercase()) {
             i.network = Some(n.network.clone()).filter(|n| !n.is_empty());
             i.metered = crate::metered_reason(n.cost).map(str::to_string);
+            i.profile = crate::Profile::from_category(n.category);
         }
     }
     Ok(list)
@@ -240,6 +245,7 @@ fn adapters() -> io::Result<Vec<Interface>> {
                 dns,
                 network: None,
                 metered: None,
+                profile: None,
             });
             cur = a.Next;
         }

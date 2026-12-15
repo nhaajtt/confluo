@@ -59,6 +59,30 @@ pub struct Interface {
     /// Why the system treats this network as one that costs money or has a data cap
     /// (`None` when it says nothing of the kind).
     pub metered: Option<String>,
+    /// How the system reads the network: public, private or a company's. Read only, never changed.
+    /// `None` when the system does not say (other systems than Windows).
+    pub profile: Option<Profile>,
+}
+
+/// The reading Windows has of a network. On a public one its firewall blocks what comes in from
+/// other PCs, which is what a receiver on another PC would meet when it knocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Public,
+    Private,
+    Domain,
+}
+
+impl Profile {
+    /// From the number the system gives (`NLM_NETWORK_CATEGORY`).
+    pub fn from_category(n: i32) -> Option<Self> {
+        match n {
+            0 => Some(Self::Public),
+            1 => Some(Self::Private),
+            2 => Some(Self::Domain),
+            _ => None,
+        }
+    }
 }
 
 impl Interface {
@@ -346,6 +370,7 @@ mod cost_tests {
             dns: Vec::new(),
             network: None,
             metered: None,
+            profile: None,
         };
         assert_eq!(i.key(), "{GUID}");
         i.network = Some("Cafe".into());

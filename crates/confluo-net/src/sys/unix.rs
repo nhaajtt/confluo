@@ -129,6 +129,7 @@ pub(crate) fn list_interfaces() -> io::Result<Vec<Interface>> {
                     dns: dns.clone(),
                     network: None,
                     metered: None,
+                    profile: None,
                     name,
                 }
             });

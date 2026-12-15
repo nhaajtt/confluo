@@ -371,6 +371,8 @@ async fn supervise(shared: Arc<Shared>, listeners: Vec<TcpListener>, cfg: SendCo
     tokio::pin!(life);
     let mut life_over = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    // Held from the receiver's yes until the end, then given back.
+    let mut awake = None;
     let reason = loop {
         tokio::select! {
             // The life of a code is the time in which a receiver may begin. After the yes only
@@ -388,6 +390,9 @@ async fn supervise(shared: Arc<Shared>, listeners: Vec<TcpListener>, cfg: SendCo
             }
             _ = tick.tick() => {
                 let g = shared.inner.lock().unwrap();
+                if awake.is_none() && g.claim.as_ref().is_some_and(|c| c.accepted) {
+                    awake = Some(crate::awake::keep());
+                }
                 if g.claim.as_ref().is_some_and(|c| c.accepted) && g.last_progress.elapsed() > cfg.stall {
                     break EndReason::Stalled;
                 }
@@ -397,6 +402,7 @@ async fn supervise(shared: Arc<Shared>, listeners: Vec<TcpListener>, cfg: SendCo
     // Close the ports first; only then say it ended, so that whoever sees the state can rely on it.
     set.shutdown().await;
     shared.state.send_replace(State::Ended(reason));
+    drop(awake);
 }
 
 async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {

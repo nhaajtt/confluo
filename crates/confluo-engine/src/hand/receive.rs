@@ -448,6 +448,8 @@ where
         let _ = wire::write_frame(&mut first, wire::DECLINE, &[]).await;
         return Err(Error::Declined);
     }
+    // From the yes until the end the PC stays awake.
+    let _awake = crate::awake::keep();
     std::fs::create_dir_all(&opts.dir)?;
     let part = Part::open(&opts.dir, &clean, &offer)?;
     if wire::write_frame(&mut first, wire::ACCEPT, &[]).await.is_err() {

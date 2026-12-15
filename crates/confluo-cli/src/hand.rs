@@ -61,8 +61,12 @@ pub fn send(args: Vec<String>) -> ExitCode {
         };
         println!("File: {} ({})", offering.offer().name.replace(char::is_control, "?"), size_words(offering.offer().size));
         println!("Code: {}", offering.code().to_text());
+        let known = hand::networks();
         for a in offering.listening() {
             println!("Listening on: {a}");
+            if let Some(w) = known.iter().find(|n| n.ip == a.ip()).and_then(hand::Network::public_warning) {
+                println!("{w}");
+            }
         }
         println!("Whoever has this code can take this file once, so send it only to the person it is for.");
         let _ = std::io::stdout().flush();

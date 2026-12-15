@@ -143,6 +143,7 @@ mod tests {
             dns: Vec::new(),
             network: None,
             metered: None,
+            profile: None,
         }
     }
 

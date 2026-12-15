@@ -6,7 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use confluo_net::Medium;
+use confluo_net::{Medium, Profile};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Network {
@@ -16,6 +16,22 @@ pub struct Network {
     pub ticked: bool,
     /// Why it is not ticked.
     pub note: Option<&'static str>,
+    /// How Windows reads this network (read only, never changed); `None` when it does not say.
+    pub profile: Option<Profile>,
+}
+
+impl Network {
+    /// What to tell the person when the system calls this network public: its firewall then usually
+    /// keeps the other PC out, whatever Confluo does.
+    pub fn public_warning(&self) -> Option<String> {
+        (self.profile == Some(Profile::Public)).then(|| {
+            format!(
+                "Windows calls {} a public network and usually keeps other PCs out of it. If the other PC cannot connect, \
+                 set this network to private in Windows Settings > Network, if you trust it.",
+                self.label
+            )
+        })
+    }
 }
 
 const VIRTUAL: &[&str] =
@@ -57,7 +73,7 @@ pub fn networks() -> Vec<Network> {
             }
             let text = format!("{} {} {}", i.label, i.name, i.description);
             let (ticked, note) = classify(i.medium, &text, *v);
-            out.push(Network { label: i.label.clone(), ip: *a, ticked, note });
+            out.push(Network { label: i.label.clone(), ip: *a, ticked, note, profile: i.profile });
         }
     }
     out
@@ -80,5 +96,20 @@ mod tests {
         assert!(!t(Medium::Tunnel, "Local", "10.8.0.2"));
         assert!(!t(Medium::Ethernet, "Docker", "172.17.0.1"));
         assert!(classify(Medium::Ethernet, "Ethernet", "1.2.3.4".parse().unwrap()).1.is_some());
+    }
+
+    #[test]
+    fn a_network_windows_calls_public_comes_with_a_warning_and_the_others_do_not() {
+        let n = |profile| Network {
+            label: "Wi-Fi".into(),
+            ip: "192.168.1.5".parse().unwrap(),
+            ticked: true,
+            note: None,
+            profile,
+        };
+        assert!(n(Some(Profile::Public)).public_warning().unwrap().contains("Wi-Fi"));
+        assert!(n(Some(Profile::Private)).public_warning().is_none());
+        assert!(n(Some(Profile::Domain)).public_warning().is_none());
+        assert!(n(None).public_warning().is_none());
     }
 }

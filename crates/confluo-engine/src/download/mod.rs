@@ -540,6 +540,8 @@ pub async fn download(
     mut command: watch::Receiver<Command>,
     on_snapshot: &mut (dyn FnMut(Snapshot) + Send),
 ) -> Result<Outcome> {
+    // The PC stays awake while this runs, and is let go when it ends, however it ends.
+    let _awake = crate::awake::keep();
     let primary_url = spec.urls.first().cloned().ok_or_else(|| Error::InvalidUrl("no url".into()))?;
     let travel = Arc::new(crate::proof::travel::Travel::default());
     let opts = RequestOptions {
