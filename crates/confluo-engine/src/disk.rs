@@ -21,6 +21,9 @@ const QUEUE_SLOTS: usize = 64;
 /// then goes alone.
 pub const QUEUE_BYTES: usize = 64 << 20;
 
+/// Bytes written between two flushes of a flushing writer.
+const FLUSH_EVERY: u64 = 128 << 20;
+
 enum Cmd {
     Write {
         offset: u64,
@@ -85,6 +88,35 @@ thread_local! {
 impl DiskWriter {
     /// Starts the writer thread. `done` is the set of bytes already on disk (from a journal).
     pub fn start(file: File, done: RangeSet) -> Self {
+        Self::start_with(file, done, false)
+    }
+
+    /// As [`start`](Self::start), and a second thread flushes the file to the disk as bytes are
+    /// written (every [`FLUSH_EVERY`] bytes), so that the flush at the end has little left to do.
+    /// What counts as durable is still only what a `sync` says.
+    pub fn start_flushing(file: File, done: RangeSet) -> Self {
+        Self::start_with(file, done, true)
+    }
+
+    fn start_with(file: File, done: RangeSet, flushing: bool) -> Self {
+        // The flusher holds its own handle; it ends when the writer thread drops its end of the channel.
+        let flusher = if flushing {
+            file.try_clone().ok().map(|f| {
+                let (ftx, frx) = std::sync::mpsc::sync_channel::<()>(1);
+                std::thread::Builder::new()
+                    .name("confluo-flush".into())
+                    .spawn(move || {
+                        while frx.recv().is_ok() {
+                            let _ = f.sync_data();
+                        }
+                    })
+                    .ok()
+                    .map(|_| ftx)
+            })
+        } else {
+            None
+        }
+        .flatten();
         let (tx, mut rx) = mpsc::channel::<Cmd>(QUEUE_SLOTS);
         let stats = Arc::new(DiskStats::default());
         let done = Arc::new(Mutex::new(done));
@@ -106,6 +138,7 @@ impl DiskWriter {
                     }
                 }
                 let _close = CloseRoom(t_room.clone());
+                let mut since_flush = 0u64;
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
                         Cmd::Write { offset, data } => {
@@ -131,6 +164,14 @@ impl DiskWriter {
                                 Ok(()) => {
                                     t_done.lock().unwrap().insert(offset, offset + len);
                                     t_stats.written.fetch_add(len, Ordering::Relaxed);
+                                    since_flush += len;
+                                    if since_flush >= FLUSH_EVERY {
+                                        since_flush = 0;
+                                        // A flush already under way is enough: this one is skipped.
+                                        if let Some(f) = &flusher {
+                                            let _ = f.try_send(());
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     *t_error.lock().unwrap() = Some((e.kind(), e.to_string()));

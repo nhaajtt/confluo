@@ -1002,3 +1002,175 @@ async fn a_third_connection_from_one_address_is_closed_at_once() {
     let r = tokio::time::timeout(Duration::from_secs(2), c.read(&mut byte)).await;
     assert!(matches!(r, Ok(Ok(0) | Err(_))), "the third connection was kept: {r:?}");
 }
+
+/// Each stage of the path of a piece on its own, on this PC: reading the file, hashing, TLS on one
+/// connection over loopback, writing with the flush at the end, the check at the end. A hand over
+/// can go no faster than its slowest stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement: run alone, 1 GiB"]
+async fn the_stages_of_a_hand_over_each_on_its_own() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const PIECE: usize = 1 << 20;
+    const GIB: usize = 1 << 30;
+    let rate = |t: Instant| (GIB >> 20) as f64 / t.elapsed().as_secs_f64();
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(dir.path(), "stage.bin", GIB);
+    // Reading: pieces of 1 MiB at their offsets, as the sender does.
+    let f = std::fs::File::open(&path).unwrap();
+    let mut buf = vec![0u8; PIECE];
+    let t = Instant::now();
+    for i in 0..GIB / PIECE {
+        read_exact_at(&f, &mut buf, (i * PIECE) as u64).unwrap();
+    }
+    println!("stage read:  {:.0} MiB/s (one thread, from the file cache)", rate(t));
+    // Hashing: one thread.
+    let t = Instant::now();
+    let mut sink = 0u8;
+    for _ in 0..GIB / PIECE {
+        sink ^= blake3::hash(&buf).as_bytes()[0];
+    }
+    println!(
+        "stage hash:  {:.0} MiB/s (one thread, blake3 of 1 MiB){}",
+        rate(t),
+        if sink == 255 { " " } else { "" }
+    );
+    // The cipher alone: both ends of one connection in memory, on this thread, no socket.
+    {
+        use std::io::{Read, Write};
+        use tokio_rustls::rustls::{ClientConnection, Connection, ServerConnection};
+        let mut c: Connection = ClientConnection::new(
+            crypto::client_config().unwrap(),
+            crypto::dns_name("confluo.hand.invalid").unwrap(),
+        )
+        .unwrap()
+        .into();
+        let mut sv: Connection = ServerConnection::new(crypto::server_config().unwrap()).unwrap().into();
+        let mut wire = Vec::new();
+        let mut pump = |from: &mut Connection, to: &mut Connection| {
+            wire.clear();
+            while from.wants_write() {
+                from.write_tls(&mut wire).unwrap();
+            }
+            let mut r = &wire[..];
+            while !r.is_empty() {
+                to.read_tls(&mut r).unwrap();
+                to.process_new_packets().unwrap();
+            }
+        };
+        while c.is_handshaking() || sv.is_handshaking() {
+            pump(&mut c, &mut sv);
+            pump(&mut sv, &mut c);
+        }
+        sv.writer().write_all(&[]).unwrap();
+        let data = vec![7u8; PIECE];
+        let mut got = vec![0u8; PIECE];
+        let t = Instant::now();
+        for _ in 0..GIB / PIECE {
+            let mut left = &data[..];
+            while !left.is_empty() {
+                let n = sv.writer().write(left).unwrap();
+                left = &left[n..];
+                pump(&mut sv, &mut c);
+                while let Ok(n) = c.reader().read(&mut got) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        println!("stage cipher: {:.0} MiB/s (encrypt and decrypt, one thread, no socket)", rate(t));
+    }
+    // TLS on one connection: frames of 1 MiB from one task to another.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = TlsAcceptor::from(crypto::server_config().unwrap());
+    let server = tokio::spawn(async move {
+        let (s, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(s).await.unwrap();
+        let data = vec![7u8; PIECE];
+        for _ in 0..GIB / PIECE {
+            tls.write_all(&data).await.unwrap();
+        }
+        tls.flush().await.unwrap();
+        let mut end = [0u8; 1];
+        let _ = tls.read(&mut end).await;
+    });
+    let name = crypto::dns_name("confluo.hand.invalid").unwrap();
+    let s = TcpStream::connect(addr).await.unwrap();
+    let mut tls =
+        tokio_rustls::TlsConnector::from(crypto::client_config().unwrap()).connect(name, s).await.unwrap();
+    let t = Instant::now();
+    let mut chunk = vec![0u8; PIECE];
+    for _ in 0..GIB / PIECE {
+        tls.read_exact(&mut chunk).await.unwrap();
+    }
+    println!(
+        "stage TLS:   {:.0} MiB/s (one connection, loopback, 1 MiB written and read at a time)",
+        rate(t)
+    );
+    drop(tls);
+    let _ = server.await;
+    // Writing: the writer thread, then the flush at the end, plain and flushing as it goes.
+    for flushing in [false, true] {
+        let out = dir.path().join(format!("out-{flushing}.bin"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .read(true)
+            .open(&out)
+            .unwrap();
+        let w = if flushing {
+            crate::disk::DiskWriter::start_flushing(file, Default::default())
+        } else {
+            crate::disk::DiskWriter::start(file, Default::default())
+        };
+        let data = bytes::Bytes::from(vec![9u8; PIECE]);
+        let t = Instant::now();
+        for i in 0..GIB / PIECE {
+            w.write((i * PIECE) as u64, data.clone()).await.unwrap();
+        }
+        let queued = t.elapsed();
+        w.sync().await.unwrap();
+        println!(
+            "stage write ({}): {:.0} MiB/s until the last piece is handed over, {:.0} MiB/s with the flush at the end ({:.0} ms of it after the last piece)",
+            if flushing { "flushing as it goes" } else { "flush only at the end" },
+            (GIB >> 20) as f64 / queued.as_secs_f64(),
+            rate(t),
+            (t.elapsed() - queued).as_secs_f64() * 1000.0
+        );
+        w.close().await;
+    }
+    // The check at the end: the hash over the piece hashes, and the whole file compared with the sender's.
+    let t = Instant::now();
+    let mut h = blake3::Hasher::new();
+    for _ in 0..GIB / PIECE {
+        h.update(&[1u8; 32]);
+    }
+    let _ = h.finalize();
+    println!("stage check: {:.2} ms for {} pieces", t.elapsed().as_secs_f64() * 1000.0, GIB / PIECE);
+}
+
+/// Links of 5 and 0.5 MiB/s (10 to 1), one connection each: the end game keeps the fast link from
+/// waiting for the slow one at the end, and the file is the same byte for byte, written once.
+#[tokio::test]
+async fn a_pair_of_links_of_ten_to_one_ends_without_the_fast_link_waiting() {
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let size = 11 << 20;
+    let o = sender(&file(src.path(), "a.bin", size), &["127.0.0.1", "127.0.0.2"]).await;
+    let d = Duration::from_millis(10);
+    let a = Link::start(ip("127.0.0.11"), o.listening()[0], Some(5 << 20), d).await;
+    let b = Link::start(ip("127.0.0.12"), o.listening()[1], Some(1 << 19), d).await;
+    let code = o.code().with_addrs(vec![a.addr, b.addr]).unwrap();
+    let mut opts = ReceiveOptions::new(dst.path().to_path_buf());
+    opts.via = vec![Via::Source(ip("127.0.0.21"))];
+    opts.lanes = 1;
+    let started = Instant::now();
+    let got = receive(&code, opts, |_| async { Decision::Accept }).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(std::fs::read(got.path).unwrap(), content(size));
+    // 11 MiB at 5.5 MiB/s is 2 s. A slow lane that is left holding two pieces at the end brings the
+    // last of them 4 s after it was asked; with the end game the fast link takes them over.
+    eprintln!("10 to 1 pair: {took:?}");
+    assert!(took < Duration::from_millis(3300), "{took:?}");
+}

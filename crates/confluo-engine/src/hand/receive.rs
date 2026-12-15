@@ -251,37 +251,131 @@ async fn first_connection(
     Err(Error::Unreachable)
 }
 
+/// What the receiver knows of one lane: how fast it brings bytes now and how many bytes it has been asked for.
+#[derive(Clone, Copy, Default)]
+struct Book {
+    /// Bytes a second, from the last pieces; 0 until a piece has come.
+    rate: f64,
+    /// Bytes asked for on this lane that have not arrived.
+    queued: u64,
+}
+
+/// Longest a lane's asked pieces are allowed to take to arrive. A lane asks ahead by its rate times this.
+const AHEAD: Duration = Duration::from_millis(500);
+/// A copy asked for again must be expected to come this much sooner than the first one.
+const END_MARGIN: Duration = Duration::from_millis(100);
+
 /// The pieces still to ask for, the ones asked for, and the ones that have arrived.
 struct Pile {
     todo: VecDeque<u32>,
+    /// Piece, then for each lane that was asked for it: the lane and when it is expected to arrive.
     flight: HashMap<u32, Vec<(usize, Instant)>>,
     have: Vec<bool>,
+    /// A copy of the piece is being written, or was: no second copy is written into the file.
+    claimed: Vec<bool>,
     hashes: Vec<[u8; 32]>,
     left: u32,
+    lanes: Vec<Book>,
+    piece: u64,
+    size: u64,
 }
 
 impl Pile {
-    fn take(&mut self, lane: usize, patience: Duration) -> Option<u32> {
-        let now = Instant::now();
-        if let Some(i) = self.todo.pop_front() {
-            self.flight.entry(i).or_default().push((lane, now));
-            return Some(i);
+    fn new(offer: &Offer, lanes: usize) -> Self {
+        let count = offer.count();
+        Self {
+            todo: (0..count).collect(),
+            flight: HashMap::new(),
+            have: vec![false; count as usize],
+            claimed: vec![false; count as usize],
+            hashes: vec![[0; 32]; count as usize],
+            left: count,
+            lanes: vec![Book::default(); lanes],
+            piece: u64::from(offer.piece),
+            size: offer.size,
         }
-        // Nothing new left: ask again for the piece that has waited longest at another lane, if it
-        // has waited longer than this lane would need.
-        let pick = self
-            .flight
-            .iter()
-            .filter(|(_, v)| !v.iter().any(|(l, _)| *l == lane))
-            .filter_map(|(i, v)| v.iter().map(|(_, t)| now - *t).min().map(|age| (*i, age)))
-            .filter(|(_, age)| *age > patience)
-            .max_by_key(|(_, age)| *age)?;
-        self.flight.get_mut(&pick.0)?.push((lane, now));
-        Some(pick.0)
     }
 
-    fn has(&self, i: u32) -> bool {
-        self.have[i as usize]
+    fn len(&self, i: u32) -> u64 {
+        (self.size - u64::from(i) * self.piece).min(self.piece)
+    }
+
+    /// How many pieces a lane asks for ahead: what it brings in [`AHEAD`], at least two so that the
+    /// next one is on its way while one arrives, at most [`MAX_DEPTH`].
+    fn depth(&self, lane: usize) -> usize {
+        let r = self.lanes[lane].rate;
+        if r <= 0.0 {
+            return 2;
+        }
+        ((r * AHEAD.as_secs_f64() / self.piece as f64).ceil() as usize).clamp(2, MAX_DEPTH)
+    }
+
+    /// When a piece of `len` bytes asked for now on this lane is expected; `None` while its rate is unknown.
+    fn eta(&self, lane: usize, len: u64) -> Option<Instant> {
+        let b = self.lanes[lane];
+        (b.rate > 0.0).then(|| Instant::now() + Duration::from_secs_f64((b.queued + len) as f64 / b.rate))
+    }
+
+    /// The next piece for a lane. New ones first. When nothing is new, the end game: a piece that
+    /// another lane holds, if this lane is expected to bring it clearly sooner than they do; the first
+    /// whole copy wins and the other is dropped on arrival (`claim`).
+    fn take(&mut self, lane: usize) -> Option<u32> {
+        let now = Instant::now();
+        let pick = if let Some(i) = self.todo.pop_front() {
+            i
+        } else {
+            let pick = self
+                .flight
+                .iter()
+                .filter(|(_, v)| !v.iter().any(|(l, _)| *l == lane))
+                .filter_map(|(i, v)| {
+                    let mine = self.eta(lane, self.len(*i))?;
+                    // The soonest of theirs; one that is overdue is slower than it was expected to be.
+                    let theirs =
+                        v.iter()
+                            .map(|(_, due)| {
+                                if *due > now {
+                                    *due
+                                } else {
+                                    now + (now - *due) + Duration::from_millis(200)
+                                }
+                            })
+                            .min()?;
+                    let gain = theirs.checked_duration_since(mine)?;
+                    (gain > END_MARGIN).then_some((*i, gain))
+                })
+                .max_by_key(|(_, g)| *g)?;
+            pick.0
+        };
+        let due = self.eta(lane, self.len(pick)).unwrap_or(now + Duration::from_secs(1));
+        self.flight.entry(pick).or_default().push((lane, due));
+        self.lanes[lane].queued += self.len(pick);
+        Some(pick)
+    }
+
+    /// A piece asked for on this lane has come (or its copy was dropped): the lane no longer holds it,
+    /// and its rate is what the bytes brought over the time they took.
+    fn arrived(&mut self, lane: usize, i: u32, took: Duration) {
+        let len = self.len(i);
+        let b = &mut self.lanes[lane];
+        b.queued = b.queued.saturating_sub(len);
+        let sample = len as f64 / took.as_secs_f64().max(0.001);
+        b.rate = if b.rate <= 0.0 { sample } else { (b.rate + sample) / 2.0 };
+        if let Some(v) = self.flight.get_mut(&i) {
+            v.retain(|(l, _)| *l != lane);
+            if v.is_empty() {
+                self.flight.remove(&i);
+            }
+        }
+    }
+
+    /// Whether this copy is the one to write: nobody has written or is writing the piece.
+    fn claim(&mut self, i: u32) -> bool {
+        if self.have[i as usize] || self.claimed[i as usize] {
+            return false;
+        }
+        self.claimed[i as usize] = true;
+        true
     }
 
     /// Pieces the disk does not hold whole (after a sync) are wanted again; returns the bytes taken back.
@@ -292,6 +386,7 @@ impl Pile {
             let len = offer.piece_len(i) as u64;
             if self.have[i as usize] && !durable.contains(at, at + len) {
                 self.have[i as usize] = false;
+                self.claimed[i as usize] = false;
                 self.left += 1;
                 self.todo.push_back(i);
                 lost += len;
@@ -313,6 +408,7 @@ impl Pile {
 
     /// A lane is gone: what it had asked for and nobody else has goes back on the pile.
     fn lost(&mut self, lane: usize) {
+        self.lanes[lane].queued = 0;
         let mut back = Vec::new();
         for (i, v) in &mut self.flight {
             v.retain(|(l, _)| *l != lane);
@@ -344,8 +440,9 @@ struct Run {
     lane_pieces: Vec<AtomicU64>,
     lane_up: Vec<AtomicU64>,
     lane_last: Vec<AtomicU64>,
+    /// Second copies that came and were dropped (the end game).
+    dropped: AtomicU64,
     t0: Instant,
-    depth: usize,
     corrupt: std::sync::atomic::AtomicBool,
     /// The first error the disk gave: it ends the transfer at once.
     fatal: Mutex<Option<(std::io::ErrorKind, String)>>,
@@ -589,13 +686,7 @@ pub fn fuzz_lane(data: &[u8]) {
                 cfg: crypto::client_config().expect("config"),
                 offer: offer.clone(),
                 token: [2; 32],
-                pile: Mutex::new(Pile {
-                    todo: (0..count).collect(),
-                    flight: HashMap::new(),
-                    have: vec![false; count as usize],
-                    hashes: vec![[0; 32]; count as usize],
-                    left: count,
-                }),
+                pile: Mutex::new(Pile::new(&offer, 1)),
                 changed: Notify::new(),
                 writer: DiskWriter::start(file.try_clone().expect("clone"), RangeSet::new()),
                 done: AtomicU64::new(0),
@@ -604,8 +695,8 @@ pub fn fuzz_lane(data: &[u8]) {
                 lane_pieces: vec![AtomicU64::new(0)],
                 lane_up: vec![AtomicU64::new(u64::MAX)],
                 lane_last: vec![AtomicU64::new(0)],
+                dropped: AtomicU64::new(0),
                 t0: Instant::now(),
-                depth: 6,
                 corrupt: std::sync::atomic::AtomicBool::new(false),
                 fatal: Mutex::new(None),
             });
@@ -720,14 +811,8 @@ async fn transfer(
     part: &Part,
     cancel: &mut Cancel,
 ) -> Result<Done> {
-    let count = offer.count();
-    let mut pile = Pile {
-        todo: (0..count).collect(),
-        flight: HashMap::new(),
-        have: vec![false; count as usize],
-        hashes: vec![[0; 32]; count as usize],
-        left: count,
-    };
+    let lanes_wanted = (pairs.len() * opts.lanes.max(1)).clamp(1, MAX_CONNECTIONS - 1);
+    let mut pile = Pile::new(&offer, lanes_wanted);
     // Pieces on the disk are never trusted from the list: hashed again, and compared with what
     // the sender says today.
     let reader = Arc::new(part.file.try_clone()?);
@@ -778,8 +863,7 @@ async fn transfer(
         }
     }
     pile.todo.retain(|i| !pile.have[*i as usize]);
-    let writer = DiskWriter::start(part.file.try_clone()?, on_disk);
-    let lanes_wanted = (pairs.len() * opts.lanes.max(1)).clamp(1, MAX_CONNECTIONS - 1);
+    let writer = DiskWriter::start_flushing(part.file.try_clone()?, on_disk);
     let run = Arc::new(Run {
         code: code.clone(),
         cfg: cfg.clone(),
@@ -794,8 +878,8 @@ async fn transfer(
         lane_pieces: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
         lane_up: (0..lanes_wanted).map(|_| AtomicU64::new(u64::MAX)).collect(),
         lane_last: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
+        dropped: AtomicU64::new(0),
         t0: Instant::now(),
-        depth: 6,
         corrupt: std::sync::atomic::AtomicBool::new(false),
         fatal: Mutex::new(None),
     });
@@ -911,6 +995,10 @@ async fn transfer(
         }
         Ok(durable) => {
             if super::timeline::on() {
+                super::timeline::mark(&format!(
+                    "second copies dropped: {}",
+                    run.dropped.load(Ordering::Relaxed)
+                ));
                 let end = run.lane_last.iter().map(|l| l.load(Ordering::Relaxed)).max().unwrap_or(0);
                 for lane in 0..lanes_wanted {
                     let (up, last) = (
@@ -1004,25 +1092,38 @@ async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>
 
 async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usize, mut s: S) -> Result<()> {
     let offer = &run.offer;
-    let mut queue: VecDeque<u32> = VecDeque::new();
-    let mut per_piece = Duration::from_millis(50);
+    // Pieces asked for on this connection, with when each was asked.
+    let mut queue: VecDeque<(u32, Instant)> = VecDeque::new();
+    // When the piece at the head of the queue began to be waited for: the last arrival, or its request.
     let mut last = Instant::now();
-    let depth = run.depth.min(MAX_DEPTH);
     loop {
-        while queue.len() < depth {
-            let patience = (per_piece * 3).max(Duration::from_millis(300));
-            let Some(i) = run.pile.lock().unwrap().take(lane, patience) else { break };
+        loop {
+            let (i, depth) = {
+                let mut p = run.pile.lock().unwrap();
+                let depth = p.depth(lane);
+                if queue.len() >= depth {
+                    break;
+                }
+                match p.take(lane) {
+                    Some(i) => (i, depth),
+                    None => break,
+                }
+            };
+            let _ = depth;
             let mut req = [wire::WANT_PIECE, 0, 0, 0, 0];
             req[1..].copy_from_slice(&i.to_be_bytes());
             wire::write_frame(&mut s, wire::WANT, &[&req]).await.map_err(|_| Error::Stalled)?;
-            queue.push_back(i);
+            if queue.is_empty() {
+                last = Instant::now();
+            }
+            queue.push_back((i, Instant::now()));
         }
         if run.all_done() {
             return Ok(());
         }
-        let Some(&want) = queue.front() else {
+        let Some(&(want, _)) = queue.front() else {
             // Nothing to ask for now: wait for the others to finish or for a piece to be given back.
-            let _ = tokio::time::timeout(Duration::from_millis(200), run.changed.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), run.changed.notified()).await;
             continue;
         };
         let expect = 36 + offer.piece_len(want);
@@ -1040,6 +1141,9 @@ async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usi
             Err(_) => return Err(Error::Stalled),
         };
         queue.pop_front();
+        let now = Instant::now();
+        run.pile.lock().unwrap().arrived(lane, want, now - last);
+        last = now;
         let body = Bytes::from(f.body);
         let index = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
         let hash: [u8; 32] = body[4..36].try_into().map_err(|_| Error::Corrupt)?;
@@ -1048,7 +1152,9 @@ async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usi
         if index != want || !same_bytes(blake3::hash(&data).as_bytes(), &hash) {
             return Err(Error::Corrupt);
         }
-        if !run.pile.lock().unwrap().has(index) {
+        // The first whole copy is the one written; a second copy of a piece (the end game asks for
+        // some twice) is dropped here, so nothing is written into the file twice.
+        if run.pile.lock().unwrap().claim(index) {
             let at = u64::from(index) * u64::from(offer.piece);
             let len = data.len() as u64;
             // The writer first, the mark after: a piece that counts as there has been handed to
@@ -1071,10 +1177,9 @@ async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usi
                 }
                 run.changed.notify_one();
             }
+        } else {
+            run.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        let now = Instant::now();
-        per_piece = (per_piece * 3 + (now - last)) / 4;
-        last = now;
     }
 }
 
@@ -1156,4 +1261,64 @@ async fn finish(
         contradiction,
         group: "X25519MLKEM768".into(),
     })
+}
+
+#[cfg(test)]
+mod pile_tests {
+    use super::*;
+
+    fn pile(pieces: u32, lanes: usize) -> Pile {
+        let offer = Offer { name: "a.bin".into(), size: u64::from(pieces) << 20, piece: 1 << 20 };
+        Pile::new(&offer, lanes)
+    }
+
+    /// The end game on a 10:1 pair of links: nothing new is left, the slow lane holds pieces it will
+    /// need seconds for, and the fast lane, free, is given the one the slow lane will bring last.
+    #[test]
+    fn a_lane_with_nothing_to_do_asks_again_for_what_a_much_slower_lane_holds() {
+        let mut p = pile(4, 2);
+        p.lanes[0].rate = 5.0 * 1048576.0; // fast
+        p.lanes[1].rate = 0.5 * 1048576.0; // slow
+        assert_eq!(p.take(1), Some(0));
+        assert_eq!(p.take(1), Some(1)); // behind the first on the slow lane: 4 s away
+        assert_eq!(p.take(0), Some(2));
+        assert_eq!(p.take(0), Some(3));
+        p.arrived(0, 2, Duration::from_millis(200));
+        p.arrived(0, 3, Duration::from_millis(200));
+        p.finish(2, [2; 32]);
+        p.finish(3, [3; 32]);
+        // Nothing new; the fast lane is expected to bring piece 1 in 0.2 s, the slow lane in 4 s.
+        assert_eq!(p.take(0), Some(1), "the piece at the back of the slow lane is the one to ask again for");
+        // The slow lane does not ask again for what the fast lane now holds: it would not be sooner.
+        assert_eq!(p.take(1), None);
+        // The first whole copy wins: the second is not written.
+        assert!(p.claim(1));
+        assert!(!p.claim(1), "a second copy must not be written into the file");
+        assert!(p.finish(1, [1; 32]));
+        assert!(!p.claim(1));
+    }
+
+    #[test]
+    fn a_lane_does_not_ask_again_when_it_would_not_be_sooner() {
+        let mut p = pile(2, 2);
+        p.lanes[0].rate = 1048576.0;
+        p.lanes[1].rate = 1048576.0;
+        assert_eq!(p.take(0), Some(0));
+        assert_eq!(p.take(0), Some(1));
+        // Piece 0 comes in 1 s either way: no gain. Piece 1 is two deep behind it: 1 s sooner here.
+        assert_eq!(p.take(1), Some(1));
+        assert_eq!(p.take(1), None, "piece 0 would not come sooner now that this lane has a piece queued");
+    }
+
+    #[test]
+    fn a_lane_asks_ahead_by_its_rate_and_never_by_more_than_the_limit() {
+        let mut p = pile(4, 1);
+        assert_eq!(p.depth(0), 2, "unknown rate: two pieces");
+        p.lanes[0].rate = 0.5 * 1048576.0;
+        assert_eq!(p.depth(0), 2);
+        p.lanes[0].rate = 8.0 * 1048576.0;
+        assert_eq!(p.depth(0), 4);
+        p.lanes[0].rate = 1000.0 * 1048576.0;
+        assert_eq!(p.depth(0), MAX_DEPTH);
+    }
 }
