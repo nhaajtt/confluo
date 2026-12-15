@@ -97,6 +97,8 @@ struct Inner {
     live: usize,
     hashes: Vec<Option<[u8; 32]>>,
     sent: u64,
+    /// Pieces that have been sent at least once (a piece asked for twice counts once in `sent`).
+    given: Vec<bool>,
     last_progress: Instant,
     ending: Option<EndReason>,
 }
@@ -261,6 +263,7 @@ fn new_shared(
             live: 0,
             hashes: vec![None; offer.count() as usize],
             sent: 0,
+            given: vec![false; offer.count() as usize],
             last_progress: Instant::now(),
             ending: None,
         }),
@@ -718,6 +721,7 @@ fn release_claim(shared: &Shared, id: u64) {
 
 async fn serve(shared: &Arc<Shared>, met: Met) {
     let Met { mut stream, kind, id, _live } = met;
+    super::timeline::mark(if kind == 0 { "first connection proven" } else { "further connection proven" });
     if kind == 0 && !first_exchange(shared, &mut stream, id).await {
         return;
     }
@@ -759,7 +763,9 @@ async fn requests<S: AsyncRead + AsyncWrite + Unpin>(shared: &Arc<Shared>, s: &m
     let offer = &shared.offer;
     while let Ok(f) = wire::read_frame(s, &[wire::WANT, wire::DONE], offer.piece, None, Some(STALL)).await {
         if f.ty == wire::DONE {
+            super::timeline::mark("check begins");
             let verdict = finish(shared, &f.body).await;
+            super::timeline::mark("check done");
             let _ = wire::write_frame(s, wire::VERDICT, &[&[u8::from(verdict.is_none())]]).await;
             shared.end(verdict.unwrap_or(EndReason::Done));
             return;
@@ -831,9 +837,18 @@ fn remember(shared: &Shared, index: u32, hash: [u8; 32], piece: bool) {
     g.hashes[index as usize] = Some(hash);
     g.last_progress = Instant::now();
     if piece {
-        g.sent = (g.sent + shared.offer.piece_len(index) as u64).min(shared.offer.size);
+        let was = g.sent;
+        if !std::mem::replace(&mut g.given[index as usize], true) {
+            g.sent += shared.offer.piece_len(index) as u64;
+        }
         let total = shared.offer.size;
         let sent = g.sent;
+        if was == 0 {
+            super::timeline::mark("first piece read");
+        }
+        if was < total && sent == total {
+            super::timeline::mark("every piece read once");
+        }
         drop(g);
         shared.state.send_replace(State::Sending { sent, total });
     }

@@ -59,8 +59,16 @@ impl Drop for Sender {
 }
 
 fn start_sender(file: &Path, on: &[&str]) -> Sender {
+    start_sender_with(file, on, None)
+}
+
+/// `timeline`: a file the sender writes the times of its steps to.
+fn start_sender_with(file: &Path, on: &[&str], timeline: Option<&Path>) -> Sender {
     let mut cmd = Command::new(exe());
     cmd.arg("send").arg(file);
+    if let Some(t) = timeline {
+        cmd.env("CONFLUO_HAND_TIMELINE", t);
+    }
     for o in on {
         cmd.args(["--on", o]);
     }
@@ -81,7 +89,14 @@ fn start_sender(file: &Path, on: &[&str]) -> Sender {
 }
 
 fn start_receiver(code: &Code, dir: &Path, from: &[&str]) -> Child {
+    start_receiver_with(code, dir, from, None)
+}
+
+fn start_receiver_with(code: &Code, dir: &Path, from: &[&str], timeline: Option<&Path>) -> Child {
     let mut cmd = Command::new(exe());
+    if let Some(t) = timeline {
+        cmd.env("CONFLUO_HAND_TIMELINE", t);
+    }
     cmd.arg("receive").arg(code.to_text()).args(["-o"]).arg(dir).arg("--yes");
     for f in from {
         cmd.args(["--from", f]);
@@ -163,6 +178,30 @@ fn a_used_code_cannot_be_used_again_and_the_wrong_code_fails() {
     assert!(!again.success(), "the offer is over, nobody answers");
 }
 
+fn epoch_us() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as i128
+}
+
+/// Prints the marks of both programs in milliseconds from the moment the receiver was started
+/// (negative: before it), the one list in time order. R is the receiver, S the sender.
+fn print_timeline(title: &str, t0: i128, receiver: &Path, sender: &Path) {
+    let mut rows: Vec<(i128, String)> = Vec::new();
+    for (tag, path) in [("R", receiver), ("S", sender)] {
+        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+            if let Some((us, what)) = line.split_once(' ')
+                && let Ok(us) = us.parse::<i128>()
+            {
+                rows.push((us - t0, format!("{tag} {what}")));
+            }
+        }
+    }
+    rows.sort();
+    println!("timeline, {title} (ms from the start of the receiver):");
+    for (us, what) in rows {
+        println!("  {:9.1}  {what}", us as f64 / 1000.0);
+    }
+}
+
 /// Sender on two addresses, a pretend link in front of each; returns seconds, or None if it failed.
 fn linked_run(
     size: u64,
@@ -174,7 +213,8 @@ fn linked_run(
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = src.path().join("big.bin");
     write_file(&file, size);
-    let s = start_sender(&file, &["127.0.0.1", "127.0.0.2"]);
+    let (tl_s, tl_r) = (src.path().join("sender.timeline"), dst.path().join("receiver.timeline"));
+    let s = start_sender_with(&file, &["127.0.0.1", "127.0.0.2"], Some(&tl_s));
     let d = Duration::from_millis(10);
     let (a, b) = rt.block_on(async {
         (
@@ -184,7 +224,8 @@ fn linked_run(
     });
     let code = s.code.with_addrs(vec![a.addr, b.addr]).unwrap();
     let started = Instant::now();
-    let mut r = start_receiver(&code, dst.path(), &["127.0.0.21"]);
+    let t0 = epoch_us();
+    let mut r = start_receiver_with(&code, dst.path(), &["127.0.0.21"], Some(&tl_r));
     let mut cut_done = (false, false);
     let status = loop {
         if let Some(st) = r.try_wait().unwrap() {
@@ -203,6 +244,10 @@ fn linked_run(
         std::thread::sleep(Duration::from_millis(20));
     };
     let secs = started.elapsed().as_secs_f64();
+    std::thread::sleep(Duration::from_millis(200)); // the sender writes its last marks after the receiver is gone
+    if cut_fast_at.is_none() && cut_both_at.is_none() {
+        print_timeline(&format!("{} MiB over {:?}", size >> 20, rates), t0, &tl_r, &tl_s);
+    }
     let exact = status.success() && same(&file, &dst.path().join("big.bin"));
     (status.success().then_some(secs), exact, secs)
 }
@@ -267,11 +312,15 @@ fn numbers_unlimited_loopback() {
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = src.path().join("huge.bin");
     write_file(&file, 2048 << 20);
-    let s = start_sender(&file, &["127.0.0.1", "127.0.0.2"]);
+    let (tl_s, tl_r) = (src.path().join("sender.timeline"), dst.path().join("receiver.timeline"));
+    let s = start_sender_with(&file, &["127.0.0.1", "127.0.0.2"], Some(&tl_s));
     let started = Instant::now();
-    let mut r = start_receiver(&s.code, dst.path(), &["127.0.0.1"]);
+    let t0 = epoch_us();
+    let mut r = start_receiver_with(&s.code, dst.path(), &["127.0.0.1"], Some(&tl_r));
     assert!(r.wait().unwrap().success());
     let secs = started.elapsed().as_secs_f64();
+    std::thread::sleep(Duration::from_millis(200));
+    print_timeline("2 GiB on loopback", t0, &tl_r, &tl_s);
     println!("2 GiB unlimited on loopback: {secs:.2} s = {:.0} MiB/s", 2048.0 / secs);
     assert!(same(&file, &dst.path().join("huge.bin")));
 }

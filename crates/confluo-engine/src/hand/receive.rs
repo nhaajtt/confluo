@@ -340,6 +340,11 @@ struct Run {
     done: AtomicU64,
     lane_bytes: Vec<AtomicU64>,
     lane_alive: Vec<std::sync::atomic::AtomicBool>,
+    /// For the timeline: pieces, and microseconds since `t0` of the connection and of the last piece, for each lane.
+    lane_pieces: Vec<AtomicU64>,
+    lane_up: Vec<AtomicU64>,
+    lane_last: Vec<AtomicU64>,
+    t0: Instant,
     depth: usize,
     corrupt: std::sync::atomic::AtomicBool,
     /// The first error the disk gave: it ends the transfer at once.
@@ -406,6 +411,7 @@ where
     F: FnOnce(Asked) -> Fut,
     Fut: Future<Output = Decision>,
 {
+    super::timeline::mark("receive: begin");
     let mut cancel = opts.cancel.clone();
     let cfg = match &opts.client {
         Some(c) => c.clone(),
@@ -422,12 +428,14 @@ where
     }
     let (first_pair, mut first, token) =
         unless_stopped(&mut cancel, first_connection(&pairs, code, &cfg)).await??;
+    super::timeline::mark("first connection: TLS and proof done");
     // The offer: limits first, then the person.
     let frame =
         unless_stopped(&mut cancel, wire::read_frame(&mut first, &[wire::OFFER], 0, None, Some(PROOF_TIME)))
             .await?
             .map_err(wire_error)?;
     let offer = Offer::parse(&frame.body)?;
+    super::timeline::mark("offer read");
     let clean = clean_name(&offer.name);
     let free = disk::free_space(&opts.dir);
     let asked = Asked {
@@ -456,6 +464,7 @@ where
         part.remove_if_empty();
         return Err(Error::Gone);
     }
+    super::timeline::mark("accepted");
     let result =
         transfer(code, &cfg, &opts, &pairs, first_pair, first, token, offer.clone(), &part, &mut cancel)
             .await;
@@ -592,6 +601,10 @@ pub fn fuzz_lane(data: &[u8]) {
                 done: AtomicU64::new(0),
                 lane_bytes: vec![AtomicU64::new(0)],
                 lane_alive: vec![std::sync::atomic::AtomicBool::new(true)],
+                lane_pieces: vec![AtomicU64::new(0)],
+                lane_up: vec![AtomicU64::new(u64::MAX)],
+                lane_last: vec![AtomicU64::new(0)],
+                t0: Instant::now(),
                 depth: 6,
                 corrupt: std::sync::atomic::AtomicBool::new(false),
                 fatal: Mutex::new(None),
@@ -778,6 +791,10 @@ async fn transfer(
         done: AtomicU64::new(already),
         lane_bytes: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
         lane_alive: (0..lanes_wanted).map(|_| std::sync::atomic::AtomicBool::new(true)).collect(),
+        lane_pieces: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
+        lane_up: (0..lanes_wanted).map(|_| AtomicU64::new(u64::MAX)).collect(),
+        lane_last: (0..lanes_wanted).map(|_| AtomicU64::new(0)).collect(),
+        t0: Instant::now(),
         depth: 6,
         corrupt: std::sync::atomic::AtomicBool::new(false),
         fatal: Mutex::new(None),
@@ -857,7 +874,9 @@ async fn transfer(
         if let Err(e) = inner {
             break Err(e);
         }
-        match run.writer.sync().await {
+        let synced = run.writer.sync().await;
+        super::timeline::mark("file synced");
+        match synced {
             Err(e) => break Err(disk_failure(e.kind(), e.to_string())),
             Ok(durable) => {
                 if durable.complement(offer.size).is_empty() {
@@ -891,6 +910,22 @@ async fn transfer(
             Err(e)
         }
         Ok(durable) => {
+            if super::timeline::on() {
+                let end = run.lane_last.iter().map(|l| l.load(Ordering::Relaxed)).max().unwrap_or(0);
+                for lane in 0..lanes_wanted {
+                    let (up, last) = (
+                        run.lane_up[lane].load(Ordering::Relaxed),
+                        run.lane_last[lane].load(Ordering::Relaxed),
+                    );
+                    super::timeline::mark(&format!(
+                        "lane {lane}: {} bytes, {} pieces, connected {} ms after the yes, idle at the end {} ms",
+                        run.lane_bytes[lane].load(Ordering::Relaxed),
+                        run.lane_pieces[lane].load(Ordering::Relaxed),
+                        if up == u64::MAX { 0 } else { up / 1000 },
+                        end.saturating_sub(last) / 1000
+                    ));
+                }
+            }
             let list = verified(&run, Some(&durable));
             run.writer.close().await;
             let mut h = blake3::Hasher::new();
@@ -944,6 +979,8 @@ async fn lane_task(run: Arc<Run>, lane: usize, pair: Pair, first: Option<Client>
                 }
             },
         };
+        run.lane_up[lane].fetch_min(run.t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        super::timeline::mark(&format!("lane {lane}: connected"));
         let end = serve_lane(&run, lane, tls).await;
         run.pile.lock().unwrap().lost(lane);
         run.changed.notify_one();
@@ -1017,9 +1054,21 @@ async fn serve_lane<S: AsyncRead + AsyncWrite + Unpin>(run: &Arc<Run>, lane: usi
             // The writer first, the mark after: a piece that counts as there has been handed to
             // the one thread that writes, ahead of the sync that proves it (`transfer`).
             run.writer.write(at, data).await.map_err(Error::Disk)?;
-            if run.pile.lock().unwrap().finish(index, hash) {
-                run.done.fetch_add(len, Ordering::Relaxed);
+            let (won, left) = {
+                let mut p = run.pile.lock().unwrap();
+                (p.finish(index, hash), p.left)
+            };
+            if won {
+                let before = run.done.fetch_add(len, Ordering::Relaxed);
                 run.lane_bytes[lane].fetch_add(len, Ordering::Relaxed);
+                run.lane_pieces[lane].fetch_add(1, Ordering::Relaxed);
+                run.lane_last[lane].store(run.t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                if before == 0 {
+                    super::timeline::mark("first piece in");
+                }
+                if left == 0 {
+                    super::timeline::mark("last piece in");
+                }
                 run.changed.notify_one();
             }
         }
@@ -1069,6 +1118,7 @@ async fn finish(
             return Err(e);
         }
     };
+    super::timeline::mark("whole-file check done");
     match verdict {
         Some(true) => {}
         Some(false) => {

@@ -26,6 +26,7 @@ mod code;
 mod crypto;
 mod receive;
 mod send;
+mod timeline;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -39,6 +40,8 @@ pub use receive::{fuzz_lane, fuzz_list};
 #[doc(hidden)]
 pub use send::fuzz_requests;
 pub use send::{EndReason, Offering, SendConfig, State, offerings_started, start as offer};
+#[doc(hidden)]
+pub use timeline::mark as mark_time;
 pub use wire::{Offer, OfferError, piece_size_for};
 #[doc(hidden)]
 pub use wire::{fuzz_frames, fuzz_offer};

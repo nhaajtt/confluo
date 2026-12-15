@@ -19,6 +19,7 @@ fn size_words(bytes: u64) -> String {
 }
 
 pub fn send(args: Vec<String>) -> ExitCode {
+    hand::mark_time("sender started");
     let (mut file, mut on, mut life) = (None, Vec::<IpAddr>::new(), None);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -79,6 +80,7 @@ pub fn send(args: Vec<String>) -> ExitCode {
                         match &s {
                             State::Claimed { from } => println!("Taken by {from}"),
                             State::Ended(r) => {
+                                hand::mark_time("exit");
                                 println!("{}", ended_words(*r));
                                 return if *r == EndReason::Done { ExitCode::SUCCESS } else { ExitCode::FAILURE };
                             }
@@ -94,6 +96,7 @@ pub fn send(args: Vec<String>) -> ExitCode {
 }
 
 pub fn receive(args: Vec<String>) -> ExitCode {
+    hand::mark_time("receiver started");
     let (mut words, mut dir, mut yes, mut via) = (Vec::new(), PathBuf::from("."), false, Vec::new());
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -137,6 +140,7 @@ pub fn receive(args: Vec<String>) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&format!("that code is not valid: {e}")),
     };
+    hand::mark_time("code read");
     let mut opts = ReceiveOptions::new(dir);
     if !via.is_empty() {
         opts.via = via;
@@ -181,6 +185,7 @@ pub fn receive(args: Vec<String>) -> ExitCode {
         })
         .await;
         show.abort();
+        hand::mark_time("exit");
         match result {
             Ok(got) => {
                 println!("Saved: {}", got.path.display());
